@@ -226,8 +226,11 @@ def test_acknowledge_and_rule_changes(client, admin_headers, db: Session):
 
 def test_fleet_series(client, admin_headers, db: Session):
     server_id, _ = enrolled_agent(client, admin_headers)
-    heartbeat_at(db, server_id, NOW)
-    samples(db, server_id, minutes=5, cpu_percent=42)
+    # Online is judged against the real clock, and NOW was taken when the
+    # module loaded: on a slow runner that's past the offline threshold.
+    now = datetime.now(UTC)
+    heartbeat_at(db, server_id, now)
+    samples(db, server_id, minutes=5, end=now, cpu_percent=42)
     body = client.get(f"{MON}/fleet?range=1h", headers=admin_headers).json()
     assert (
         body["servers"][0]["name"] == "web-1"
