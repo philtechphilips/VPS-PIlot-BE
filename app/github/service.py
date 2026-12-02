@@ -107,7 +107,10 @@ def manifest(db: Session, user_id: str, organization: str | None) -> dict[str, A
         "redirect_url": page,
         "setup_url": page,
         "setup_on_update": True,
-        "public": False,
+        # Public so it can be installed on organizations as well as the account
+        # that owns it (GitHub allows a private app only on its owner). Anyone
+        # could install it, but only accounts added from the dashboard count.
+        "public": True,
         # Read code, metadata and pull requests only: enough to list and clone
         # repositories, and to hear about pushes and pull requests (previews).
         "default_permissions": {
@@ -263,6 +266,12 @@ def _upsert_installation(db: Session, app: GitHubApp, data: dict) -> GitHubInsta
     return inst
 
 
+def _own_account(app: GitHubApp, data: dict) -> bool:
+    """Installed on the account that owns the app: it counts without asking."""
+    login = str((data.get("account") or {}).get("login") or "")
+    return bool(login) and login.lower() == app.owner_login.lower()
+
+
 def register_installation(db: Session, installation_id: int) -> GitHubInstallation:
     """Called when GitHub redirects back after installing. The id comes from
     the browser, so it is checked with GitHub (it must belong to our app)."""
@@ -273,24 +282,28 @@ def register_installation(db: Session, installation_id: int) -> GitHubInstallati
     return inst
 
 
-def sync_installations(db: Session) -> list[GitHubInstallation]:
+def sync_installations(db: Session) -> list[dict]:
+    """Refresh the installations in use from GitHub. Returns the ones GitHub
+    has that aren't added yet (an organization owner approved a request, or
+    someone else installed the public app), for an admin to add or ignore."""
     app = _require_app(db)
     found = _call(
         "GET", "/app/installations", token=app_jwt(app), params={"per_page": 100}
     )
     seen = set()
+    pending = []
     for data in found or []:
-        seen.add(_upsert_installation(db, app, data).id)
+        seen.add(int(data["id"]))
+        if db.get(GitHubInstallation, int(data["id"])) or _own_account(app, data):
+            _upsert_installation(db, app, data)
+        else:
+            pending.append(data)
     for inst in db.scalars(select(GitHubInstallation)):
         if inst.id not in seen:
             db.delete(inst)
             _tokens.pop(inst.id, None)
     db.commit()
-    return list(
-        db.scalars(
-            select(GitHubInstallation).order_by(GitHubInstallation.account_login)
-        )
-    )
+    return pending
 
 
 def installations(db: Session) -> list[GitHubInstallation]:
@@ -392,7 +405,9 @@ def handle_installation_event(
         if inst:
             db.delete(inst)
         _tokens.pop(inst_id, None)
-    else:
+    # Other accounts are added from the dashboard, so installing the public
+    # app somewhere doesn't add that account's repositories by itself.
+    elif db.get(GitHubInstallation, inst_id) or _own_account(app, data):
         inst = _upsert_installation(db, app, data)
         if action == "suspend":
             inst.suspended_at = _now()

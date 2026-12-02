@@ -123,7 +123,8 @@ def test_manifest_asks_for_read_only_access_and_push_events(
         manifest["hook_attributes"]["url"]
         == "https://pilot.example.com/api/v1/github/webhook"
     )
-    assert manifest["public"] is False
+    # Installable on organizations; only accounts added in VPSPilot count.
+    assert manifest["public"] is True
     bad = client.post(
         f"{GH}/manifest", json={"organization": "a/b"}, headers=admin_headers
     )
@@ -287,6 +288,63 @@ def test_installation_removed_on_github(client, linked_app, db: Session):
     from app.github.models import GitHubInstallation
 
     assert db.query(GitHubInstallation).count() == 0
+
+
+def installation_event(client_, action, inst_id, login):
+    raw = json.dumps(
+        {"action": action, "installation": {"id": inst_id, "account": {"login": login}}}
+    ).encode()
+    return client_.post(
+        f"{GH}/webhook",
+        content=raw,
+        headers={"X-GitHub-Event": "installation", "X-Hub-Signature-256": sign(raw)},
+    )
+
+
+def test_installing_the_public_app_elsewhere_adds_nothing(
+    client, admin_headers, fake, db: Session
+):
+    from app.github.models import GitHubInstallation
+
+    connect(client, admin_headers)
+    assert installation_event(client, "created", 88, "mallory").status_code == 202
+    assert db.query(GitHubInstallation).count() == 0
+    # The account that owns the app counts without asking.
+    installation_event(client, "created", 77, "acme")
+    assert [i.id for i in db.query(GitHubInstallation)] == [77]
+
+
+def test_refresh_offers_installations_to_add(client, admin_headers, fake, db: Session):
+    fake.installations[88] = {
+        "id": 88,
+        "account": {"login": "partner-org", "type": "Organization"},
+        "repository_selection": "all",
+    }
+    connect(client, admin_headers)
+    status = client.get(f"{GH}/status?refresh=true", headers=admin_headers).json()
+    assert [i["account_login"] for i in status["installations"]] == ["acme"]
+    assert status["pending"] == [
+        {
+            "id": 88,
+            "account_login": "partner-org",
+            "account_type": "Organization",
+            "account_avatar_url": None,
+        }
+    ]
+
+    client.post(
+        f"{GH}/installations", json={"installation_id": 88}, headers=admin_headers
+    )
+    status = client.get(f"{GH}/status?refresh=true", headers=admin_headers).json()
+    assert {i["account_login"] for i in status["installations"]} == {
+        "acme",
+        "partner-org",
+    }
+    assert status["pending"] == []
+    # Once added, GitHub's events for it apply.
+    installation_event(client, "suspend", 88, "partner-org")
+    status = client.get(f"{GH}/status", headers=admin_headers).json()
+    assert [i["suspended"] for i in status["installations"]] == [False, True]
 
 
 def test_agent_validates_git_tokens():

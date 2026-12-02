@@ -46,13 +46,26 @@ def _installation(inst: GitHubInstallation) -> dict[str, Any]:
     }
 
 
-def _status(db, app: GitHubApp | None) -> dict[str, Any]:
+def _pending(data: dict) -> dict[str, Any]:
+    account = data.get("account") or {}
+    return {
+        "id": int(data["id"]),
+        "account_login": str(account.get("login") or ""),
+        "account_type": str(account.get("type") or "User"),
+        "account_avatar_url": account.get("avatar_url"),
+    }
+
+
+def _status(
+    db, app: GitHubApp | None, pending: list[dict] | None = None
+) -> dict[str, Any]:
     if app is None:
         return {
             "connected": False,
             "webhooks_available": service._webhook_base(db) is not None,
             "app": None,
             "installations": [],
+            "pending": [],
         }
     return {
         "connected": True,
@@ -68,18 +81,21 @@ def _status(db, app: GitHubApp | None) -> dict[str, Any]:
             "created_at": app.created_at,
         },
         "installations": [_installation(i) for i in service.installations(db)],
+        # Only after a refresh: installed on GitHub but not added here yet.
+        "pending": [_pending(p) for p in pending or []],
     }
 
 
 @router.get("/status")
 def github_status(db: DbSession, _: AdminUser, refresh: bool = False):
     app = service.get_app(db)
+    pending = None
     if app and refresh:
         try:
-            service.sync_installations(db)
+            pending = service.sync_installations(db)
         except service.GitHubIntegrationError as error:
             _raise(error)
-    return _status(db, app)
+    return _status(db, app, pending)
 
 
 @router.post("/manifest")
