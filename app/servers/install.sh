@@ -33,9 +33,22 @@ echo "    $PRETTY_NAME · $(uname -m) · control plane $API_URL"
 export DEBIAN_FRONTEND=noninteractive
 # Keep apt quiet: no needrestart prompts or reports during install.
 export NEEDRESTART_MODE=a NEEDRESTART_SUSPEND=1
-echo "==> Installing dependencies (python3, python3-psutil, git)"
-apt-get update -qq
-apt-get install -y -qq python3 python3-psutil git curl ca-certificates >/dev/null
+# Only what's missing, so upgrades usually don't touch apt at all.
+missing=""
+for pkg in python3 python3-psutil git curl ca-certificates; do
+  dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "ok installed" || missing="$missing $pkg"
+done
+if [ -n "$missing" ]; then
+  echo "==> Installing dependencies:$missing"
+  # A broken third-party source (a PPA that moved or renamed itself) makes
+  # apt-get update fail; the other lists are still fine, so carry on, and a
+  # package that really can't be found fails the install below.
+  apt-get update -qq || echo "    apt-get update reported a problem with one of this server's package sources; continuing"
+  # shellcheck disable=SC2086 # one word per package
+  apt-get install -y -qq $missing >/dev/null
+else
+  echo "==> Dependencies already installed"
+fi
 
 echo "==> Creating unprivileged user 'vpspilot'"
 id vpspilot >/dev/null 2>&1 || useradd --system --home /var/lib/vpspilot --shell /usr/sbin/nologin vpspilot
