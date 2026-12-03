@@ -107,6 +107,20 @@ class CodeRequest(BaseModel):
     code: SixDigits
 
 
+class TotpReplaceRequest(BaseModel):
+    password: Annotated[str, Field(min_length=1, max_length=128)]
+
+
+class TotpReplaceResponse(TotpSetupResponse):
+    # Carries the new secret, encrypted, until a code from the new app confirms it.
+    token: str
+
+
+class TotpReplaceConfirm(BaseModel):
+    token: Annotated[str, Field(min_length=1, max_length=2000)]
+    code: SixDigits
+
+
 class RecoveryCodesResponse(BaseModel):
     recovery_codes: list[str]
 

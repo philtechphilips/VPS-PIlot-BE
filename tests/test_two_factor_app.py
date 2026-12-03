@@ -174,3 +174,73 @@ def test_qr_is_scannable_shape(client, db: Session, outbox):
         f"otpauth://totp/VPSPilot:bob%40example.com?secret={body['secret']}"
         "&issuer=VPSPilot"
     )
+
+
+def replace_totp(client, headers, password=PASSWORD):
+    return client.post(
+        f"{AUTH}/2fa/totp/replace", json={"password": password}, headers=headers
+    )
+
+
+def confirm_replacement(client, headers, token: str, code: str):
+    return client.post(
+        f"{AUTH}/2fa/totp/replace/confirm",
+        json={"token": token, "code": code},
+        headers=headers,
+    )
+
+
+def test_replace_authenticator_moves_sign_in_to_the_new_app(
+    client, db: Session, outbox
+):
+    create_user(db, "bob@example.com")
+    headers = sign_in(client, outbox, "bob@example.com")
+    old_secret, old_codes = enable_totp(client, headers)
+
+    body = replace_totp(client, headers).json()
+    assert body["qr_svg"].startswith("<svg") and body["secret"] != old_secret
+    # Until a code from the new app confirms it, the old app still signs in.
+    challenge = start_login(client, "bob@example.com").json()["challenge_id"]
+    assert verify(client, challenge, next_code(old_secret)).status_code == 200
+
+    new_code = totp_at(body["secret"], current_totp_step())
+    confirm = confirm_replacement(client, headers, body["token"], new_code)
+    assert confirm.status_code == 200, confirm.text
+    new_codes = confirm.json()["recovery_codes"]
+    assert len(new_codes) == 10 and not set(new_codes) & set(old_codes)
+
+    old = start_login(client, "bob@example.com").json()["challenge_id"]
+    assert (
+        verify(client, old, totp_at(old_secret, current_totp_step())).status_code == 400
+    )
+    assert verify(client, old, old_codes[0]).status_code == 400
+    new = start_login(client, "bob@example.com").json()["challenge_id"]
+    assert verify(client, new, next_code(body["secret"])).status_code == 200
+
+
+def test_replacing_needs_the_password_and_an_authenticator(client, db: Session, outbox):
+    create_user(db, "bob@example.com")
+    headers = sign_in(client, outbox, "bob@example.com")
+    assert replace_totp(client, headers).status_code == 409
+    enable_totp(client, headers)
+    assert replace_totp(client, headers, "not-the-password-1").status_code == 400
+
+
+def test_replacement_token_is_checked(client, db: Session, outbox):
+    create_user(db, "bob@example.com")
+    create_user(db, "amy@example.com")
+    bob = sign_in(client, outbox, "bob@example.com")
+    enable_totp(client, bob)
+    body = replace_totp(client, bob).json()
+    code = totp_at(body["secret"], current_totp_step())
+
+    assert (
+        confirm_replacement(client, bob, body["token"] + "x", code).status_code == 400
+    )
+    amy = sign_in(client, outbox, "amy@example.com")
+    assert confirm_replacement(client, amy, body["token"], code).status_code == 400
+    wrong = f"{(int(code) + 1) % 1_000_000:06d}"
+    assert confirm_replacement(client, bob, body["token"], wrong).status_code == 400
+    # It only carries the pending secret: it can't stand in for a sign-in.
+    me = client.get(f"{AUTH}/me", headers={"Authorization": f"Bearer {body['token']}"})
+    assert me.status_code == 401

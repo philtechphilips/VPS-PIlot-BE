@@ -4,6 +4,7 @@ two-factor codes, rotating refresh sessions and password resets."""
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
+import jwt
 from sqlalchemy.orm import Session
 
 from app.auth import emails
@@ -385,18 +386,88 @@ def confirm_totp(db: Session, user: User, code: str) -> list[str]:
 
     user.totp_enabled_at = _now()
     user.two_factor_enabled = True
-    codes = generate_recovery_codes()
-    crud.hard_delete_many(db, RecoveryCode, {"user_id": user.id})
-    for recovery in codes:
-        db.add(RecoveryCode(user_id=user.id, code_hash=hash_token(recovery)))
-    db.commit()
-    db.refresh(user)
+    codes = _issue_recovery_codes(db, user)
     events.record(
         db,
         "authenticator_enabled",
         f"Authenticator app set up for {user.email}",
         "Sign-ins now ask for a code from the app. New recovery codes were issued "
         "and the old ones stopped working.",
+        user=user,
+        actor=(f"user:{user.id}", user.email),
+    )
+    return codes
+
+
+def _issue_recovery_codes(db: Session, user: User) -> list[str]:
+    """New recovery codes; the old ones stop working. Commits."""
+    codes = generate_recovery_codes()
+    crud.hard_delete_many(db, RecoveryCode, {"user_id": user.id})
+    for recovery in codes:
+        db.add(RecoveryCode(user_id=user.id, code_hash=hash_token(recovery)))
+    db.commit()
+    db.refresh(user)
+    return codes
+
+
+REPLACE_TOTP_MINUTES = 15
+
+
+def begin_totp_replacement(
+    db: Session, user: User, password: str
+) -> tuple[str, str, str]:
+    """Start moving the authenticator to a new app. Returns (secret,
+    otpauth_uri, token). The current app keeps working until a code from the
+    new one is confirmed; until then the new secret travels only in the
+    token, encrypted, so nothing is stored. Needs the password, so a stolen
+    session can't swap the second factor."""
+    if not user.totp_enabled:
+        raise AuthError(409, "Set up an authenticator app first")
+    valid, _ = verify_password(password, user.password)
+    if not valid:
+        raise AuthError(400, "That password isn't right")
+    secret = generate_totp_secret()
+    token = jwt.encode(
+        {
+            "purpose": "totp-replace",
+            "sub": str(user.id),
+            "secret": encrypt_secret(secret),
+            "exp": _now() + timedelta(minutes=REPLACE_TOTP_MINUTES),
+        },
+        settings.secret_key,
+        algorithm="HS256",
+    )
+    return secret, totp_uri(secret, user.email), token
+
+
+def confirm_totp_replacement(
+    db: Session, user: User, token: str, code: str
+) -> list[str]:
+    """Switch to the new authenticator once a code from it matches. Returns
+    new recovery codes, shown once; the old app and old codes stop working."""
+    try:
+        claims = jwt.decode(token, settings.secret_key, algorithms=["HS256"])
+    except jwt.PyJWTError:
+        raise AuthError(400, "This setup expired. Start again.") from None
+    if claims.get("purpose") != "totp-replace" or claims.get("sub") != str(user.id):
+        raise AuthError(400, "This setup isn't yours. Start again.")
+    step = (
+        match_totp(decrypt_secret(claims["secret"]), code) if code.isdigit() else None
+    )
+    if step is None:
+        raise AuthError(
+            400, "That code didn't match. Check the time on your phone and try again."
+        )
+    user.totp_secret = claims["secret"]
+    user.totp_last_step = step
+    user.totp_enabled_at = _now()
+    codes = _issue_recovery_codes(db, user)
+    events.record(
+        db,
+        "authenticator_replaced",
+        f"Authenticator app changed for {user.email}",
+        "Sign-ins now ask for a code from the new app; the old one no longer works. "
+        "New recovery codes were issued and the old ones stopped working.",
         user=user,
         actor=(f"user:{user.id}", user.email),
     )

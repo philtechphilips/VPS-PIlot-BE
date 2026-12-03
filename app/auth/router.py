@@ -22,6 +22,9 @@ from app.auth.schemas import (
     SessionResponse,
     SetupRequest,
     SetupStatus,
+    TotpReplaceConfirm,
+    TotpReplaceRequest,
+    TotpReplaceResponse,
     TotpSetupResponse,
     TwoFactorStatus,
     VerifyRequest,
@@ -257,6 +260,15 @@ def two_factor_status(current_user: CurrentUser, db: DbSession):
     )
 
 
+def _qr_svg(uri: str) -> str:
+    # Dark modules on white (many scanners can't read inverted codes), the
+    # standard 4-module quiet zone, and a viewBox instead of a fixed size so
+    # the browser scales the code rather than cropping it.
+    return segno.make(uri, error="m").svg_inline(
+        border=4, omitsize=True, dark="#000000", light="#ffffff"
+    )
+
+
 @router.post("/2fa/totp/setup", response_model=TotpSetupResponse)
 def totp_setup(current_user: CurrentUser, db: DbSession):
     """Start authenticator setup: returns the secret and a QR code to scan."""
@@ -264,13 +276,62 @@ def totp_setup(current_user: CurrentUser, db: DbSession):
         secret, uri = service.begin_totp_setup(db, current_user)
     except service.AuthError as error:
         _raise(error)
-    # Dark modules on white (many scanners can't read inverted codes), the
-    # standard 4-module quiet zone, and a viewBox instead of a fixed size so
-    # the browser scales the code rather than cropping it.
-    qr_svg = segno.make(uri, error="m").svg_inline(
-        border=4, omitsize=True, dark="#000000", light="#ffffff"
+    return TotpSetupResponse(secret=secret, otpauth_uri=uri, qr_svg=_qr_svg(uri))
+
+
+@router.post(
+    "/2fa/totp/replace",
+    response_model=TotpReplaceResponse,
+    dependencies=[limit("2fa-replace", 5, 900)],
+)
+def totp_replace(
+    body: TotpReplaceRequest,
+    request: Request,
+    current_user: CurrentUser,
+    db: DbSession,
+):
+    """Start moving the authenticator to a new app (new phone). The current
+    app keeps working until /2fa/totp/replace/confirm."""
+    try:
+        secret, uri, token = service.begin_totp_replacement(
+            db, current_user, body.password
+        )
+    except service.AuthError as error:
+        _audit(
+            db,
+            request,
+            "auth.2fa.totp_replace",
+            "failure",
+            current_user,
+            detail=error.detail,
+        )
+        _raise(error)
+    return TotpReplaceResponse(
+        secret=secret, otpauth_uri=uri, qr_svg=_qr_svg(uri), token=token
     )
-    return TotpSetupResponse(secret=secret, otpauth_uri=uri, qr_svg=qr_svg)
+
+
+@router.post(
+    "/2fa/totp/replace/confirm",
+    response_model=RecoveryCodesResponse,
+    dependencies=[limit("2fa", 10, 300)],
+)
+def totp_replace_confirm(
+    body: TotpReplaceConfirm,
+    request: Request,
+    current_user: CurrentUser,
+    db: DbSession,
+):
+    """Switch to the new app once a code from it matches. Returns new
+    recovery codes, which are only ever shown here."""
+    try:
+        codes = service.confirm_totp_replacement(
+            db, current_user, body.token, body.code
+        )
+    except service.AuthError as error:
+        _raise(error)
+    _audit(db, request, "auth.2fa.totp_replace", "success", current_user)
+    return RecoveryCodesResponse(recovery_codes=codes)
 
 
 @router.post(
