@@ -6,6 +6,7 @@ checked from here; certificates are read from the server by the agent.
 """
 
 import re
+import secrets
 import socket
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
@@ -27,6 +28,12 @@ from app.users.models import Role, User
 HOST_RE = re.compile(
     r"(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 )
+# On a wildcard (*.example.com), the proxy asks the app at this path before it
+# fetches a certificate for a new name: GET <path>?domain=<name>, 2xx = yes.
+CHECK_PATH_RE = re.compile(r"/[A-Za-z0-9._~/-]{0,200}")
+# The first agent that can serve one; older agents refuse the whole proxy
+# config if it has a wildcard in it.
+WILDCARD_AGENT = (1, 1, 9)
 STATUS_EVERY = timedelta(hours=6)
 _dns_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="dns")
 
@@ -42,17 +49,45 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
+def is_wildcard(hostname: str) -> bool:
+    """*.example.com: every name one level under example.com."""
+    return hostname.startswith("*.")
+
+
 def normalise(hostname: str) -> str:
     host = hostname.strip().lower().rstrip(".")
     if host.startswith(("http://", "https://")) or "/" in host:
         raise DomainError(422, "Enter just the hostname, like shop.example.com")
+    if is_wildcard(host):
+        if not HOST_RE.fullmatch(host[2:]):
+            raise DomainError(422, "Enter a wildcard like *.example.com")
+        return host
     if not HOST_RE.fullmatch(host):
         raise DomainError(422, "That isn't a valid hostname")
     return host
 
 
+def _agent_version(server: Server | None) -> tuple[int, ...]:
+    try:
+        return tuple(int(p) for p in (server.agent_version or "0").split(".")[:3])
+    except (AttributeError, ValueError):
+        return (0,)
+
+
+def normalise_check_path(host: str, path: str | None) -> str | None:
+    path = (path or "").strip()
+    if not path:
+        return None
+    if not is_wildcard(host):
+        raise DomainError(422, "Only a wildcard domain asks the app first")
+    if not CHECK_PATH_RE.fullmatch(path):
+        raise DomainError(422, "Enter a path on the app, like /tls/allowed")
+    return path
+
+
 def list_domains(db: Session, application_id: str | None = None) -> list[Domain]:
-    query = select(Domain).order_by(Domain.hostname)
+    # Wildcards last, so an app's first domain is one you can open.
+    query = select(Domain).order_by(Domain.hostname.startswith("*."), Domain.hostname)
     if application_id:
         query = query.where(Domain.application_id == application_id)
     return list(db.scalars(query))
@@ -70,8 +105,15 @@ def _resolve(host: str) -> list[str]:
 
 def check_dns(db: Session, domain: Domain) -> None:
     server = db.get(Server, domain.server_id)
+    # A wildcard is checked through a made-up name under it, which only a
+    # wildcard DNS record answers.
+    name = (
+        f"vpspilot-{secrets.token_hex(4)}.{domain.hostname[2:]}"
+        if is_wildcard(domain.hostname)
+        else domain.hostname
+    )
     try:
-        addresses = _dns_pool.submit(_resolve, domain.hostname).result(timeout=4)
+        addresses = _dns_pool.submit(_resolve, name).result(timeout=4)
     except (OSError, FutureTimeout):
         addresses = []
     server_ips = set((server.ip_addresses or []) if server else [])
@@ -124,6 +166,7 @@ def desired_sites(db: Session, server_id: str) -> list[dict[str, Any]]:
         app = db.get(Application, d.application_id) if d.application_id else None
         if app is None:
             continue
+        check = (d.meta or {}).get("check_path")
         sites.append(
             {
                 "host": d.hostname,
@@ -132,6 +175,7 @@ def desired_sites(db: Session, server_id: str) -> list[dict[str, Any]]:
                 "upstream": f"host:{app.host_port}"
                 if app.runtime == "systemd"
                 else f"vp-{app.name}:{app.container_port}",
+                **({"check": check} if check and is_wildcard(d.hostname) else {}),
                 **{k: v for k, v in (d.access or {}).items() if v},
             }
         )
@@ -167,11 +211,22 @@ def create(
     db: Session, data: dict[str, Any], actor: str, label: str, request=None
 ) -> list[Domain]:
     host = normalise(data["hostname"])
+    check_path = normalise_check_path(host, data.get("check_path"))
+    if is_wildcard(host) and data.get("redirect_www"):
+        raise DomainError(422, "A wildcard already covers www")
     if db.scalar(select(Domain).where(Domain.hostname == host)):
         raise DomainError(409, f"{host} is already added")
     app = db.get(Application, data["application_id"])
     if app is None:
         raise DomainError(404, "Application not found")
+    server = db.get(Server, app.server_id)
+    if is_wildcard(host) and _agent_version(server) < WILDCARD_AGENT:
+        raise DomainError(
+            409,
+            f"Upgrade the agent on {server.name if server else 'this server'} "
+            f"to {'.'.join(map(str, WILDCARD_AGENT))} or later first; older "
+            "agents can't serve a wildcard",
+        )
     created = []
     domain = Domain(
         id=new_id(),
@@ -180,6 +235,7 @@ def create(
         application_id=app.id,
         tls_mode=data.get("tls_mode") or "auto",
         status="pending",
+        meta={"check_path": check_path} if check_path else {},
         created_by=label[:64],
         created_at=_now(),
     )
@@ -211,9 +267,23 @@ def create(
 
 
 def update(
-    db: Session, domain: Domain, tls_mode: str, actor: str, label: str, request=None
+    db: Session,
+    domain: Domain,
+    tls_mode: str | None,
+    actor: str,
+    label: str,
+    request=None,
+    check_path: str | None = None,
+    set_check_path: bool = False,
 ) -> Domain:
-    domain.tls_mode = tls_mode
+    """Change how a domain is served; `set_check_path` with an empty path
+    stops a wildcard asking the app first."""
+    if tls_mode:
+        domain.tls_mode = tls_mode
+    if set_check_path:
+        path = normalise_check_path(domain.hostname, check_path)
+        meta = {k: v for k, v in (domain.meta or {}).items() if k != "check_path"}
+        domain.meta = {**meta, "check_path": path} if path else meta
     db.flush()
     apply(db, domain.server_id, actor, label, request)
     return domain
@@ -280,7 +350,10 @@ def queue_status(
         d.hostname
         for d in db.scalars(
             select(Domain).where(
-                Domain.server_id == server_id, Domain.tls_mode != "off"
+                Domain.server_id == server_id,
+                Domain.tls_mode != "off",
+                # A wildcard's certificates are per name, made on demand.
+                ~Domain.hostname.startswith("*."),
             )
         )
     ]
@@ -313,13 +386,16 @@ def refresh_due(db: Session) -> int:
     cutoff = _now() - STATUS_EVERY
     servers = set()
     for d in db.scalars(select(Domain)):
-        checked = d.cert_checked_at
+        # A wildcard has no certificate of its own to read, only DNS.
+        wildcard = is_wildcard(d.hostname)
+        checked = d.dns_checked_at if wildcard else d.cert_checked_at
         if (
             checked is None
             or (checked.tzinfo is None and checked.replace(tzinfo=UTC) < cutoff)
             or (checked.tzinfo and checked < cutoff)
         ):
-            servers.add(d.server_id)
+            if not wildcard:
+                servers.add(d.server_id)
             check_dns(db, d)
     db.commit()
     for server_id in servers:

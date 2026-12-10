@@ -22,6 +22,9 @@ def _raise(error: service.DomainError) -> NoReturn:
     raise HTTPException(status_code=error.status_code, detail=error.detail)
 
 
+CheckPath = Annotated[str, StringConstraints(strip_whitespace=True, max_length=201)]
+
+
 class DomainCreate(BaseModel):
     hostname: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=3, max_length=253)
@@ -29,10 +32,14 @@ class DomainCreate(BaseModel):
     application_id: Annotated[str, StringConstraints(max_length=32)]
     tls_mode: TlsMode = "auto"
     redirect_www: bool = False
+    # Wildcards only: the path on the app asked before each new certificate.
+    check_path: CheckPath | None = None
 
 
 class DomainUpdate(BaseModel):
-    tls_mode: TlsMode
+    tls_mode: TlsMode | None = None
+    # Wildcards only; "" or null stops asking the app.
+    check_path: CheckPath | None = None
 
 
 class AccessIn(BaseModel):
@@ -73,6 +80,8 @@ def _out(db, d: Domain) -> dict:
         "application_id": d.application_id,
         "application_name": app.name if app else None,
         "redirect_to": d.redirect_to,
+        "wildcard": service.is_wildcard(d.hostname),
+        "check_path": (d.meta or {}).get("check_path"),
         "tls_mode": d.tls_mode,
         "status": d.status,
         "error": d.error,
@@ -84,7 +93,9 @@ def _out(db, d: Domain) -> dict:
         "cert_days_left": days,
         "cert_error": d.cert_error,
         "cert_checked_at": d.cert_checked_at,
-        "uptime": uptime.summary(db, d.id) if d.application_id else None,
+        "uptime": uptime.summary(db, d.id)
+        if d.application_id and not service.is_wildcard(d.hostname)
+        else None,
         "access": {
             "user": ((d.access or {}).get("auth") or {}).get("user"),
             "password": bool((d.access or {}).get("auth")),
@@ -150,11 +161,24 @@ def update_domain(
 ):
     d = _get(db, domain_id)
     actor, label = audit.user_actor(user)
+    set_check_path = "check_path" in body.model_fields_set
     try:
-        service.update(db, d, body.tls_mode, actor, label, request)
+        service.update(
+            db,
+            d,
+            body.tls_mode,
+            actor,
+            label,
+            request,
+            check_path=body.check_path,
+            set_check_path=set_check_path,
+        )
     except service.DomainError as error:
         _raise(error)
-    _audit(db, user, request, "domain.update", d.hostname, f"TLS {body.tls_mode}")
+    changes = [f"TLS {body.tls_mode}"] if body.tls_mode else []
+    if set_check_path:
+        changes.append(f"asks {body.check_path}" if body.check_path else "asks no one")
+    _audit(db, user, request, "domain.update", d.hostname, ", ".join(changes))
     return _out(db, d)
 
 

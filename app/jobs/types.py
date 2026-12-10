@@ -362,8 +362,19 @@ Cidr = Annotated[str, StringConstraints(pattern=r"^[0-9a-fA-F:.]{2,39}(/\d{1,3})
 
 
 class ProxySite(Strict):
-    host: ProxyHost
+    # A hostname, or *.example.com for every name one level under it.
+    host: Annotated[
+        str,
+        StringConstraints(
+            max_length=255,
+            pattern=r"^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
+        ),
+    ]
     tls: Literal["auto", "internal", "off"]
+    # Wildcards: the app's path asked before a certificate for a new name.
+    check: (
+        Annotated[str, StringConstraints(pattern=r"^/[A-Za-z0-9._~/-]{0,200}$")] | None
+    ) = None
     upstream: (
         Annotated[
             str,

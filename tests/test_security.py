@@ -7,6 +7,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.agent_version import AGENT_VERSION
 from app.apps.models import Application, Deployment
 from app.audit.models import AuditLog
 from app.jobs.models import Job
@@ -98,9 +99,9 @@ def test_severity_from_rating_or_cvss():
 
 @pytest.fixture
 def released(client, admin_headers, db: Session):
-    """An app with a live deployment on a 1.1.7 agent."""
+    """An app with a live deployment on an up-to-date agent."""
     server_id, agent = enrolled_agent(client, admin_headers)
-    _agent(db, server_id, "1.1.7")
+    _agent(db, server_id, AGENT_VERSION)
     app = client.post(APPS, json=git_app(server_id), headers=admin_headers).json()
     job = claim(client, agent)
     result = {"commit_sha": "a" * 40, "build_plan": "Next.js · pnpm 10 · Node 18"}
@@ -348,8 +349,8 @@ def test_outdated_agents_alert_after_three_days(client, admin_headers, db: Sessi
     assert alert.state == "pending"
     monitoring.evaluate(db, now + timedelta(days=3, minutes=1))
     assert db.get(Alert, alert.id).state == "firing"
-    assert "latest 1.1.7" in db.get(Alert, alert.id).detail
-    _agent(db, server_id, "1.1.7")
+    assert f"latest {AGENT_VERSION}" in db.get(Alert, alert.id).detail
+    _agent(db, server_id, AGENT_VERSION)
     monitoring.evaluate(db, now + timedelta(days=3, minutes=2))
     assert db.get(Alert, alert.id).state == "resolved"
 
@@ -364,7 +365,7 @@ def test_apps_never_scanned_get_one_scan_an_hour(client, admin_headers, db: Sess
     _agent(db, server_id, "1.1.5")
     client.post(APPS, json=git_app(server_id), headers=admin_headers)
     complete(client, agent, claim(client, agent)["id"])
-    _agent(db, server_id, "1.1.7")  # upgraded after the deploy
+    _agent(db, server_id, AGENT_VERSION)  # upgraded after the deploy
     security.run_due(db)
     security.run_due(db)
     assert db.query(Job).filter(Job.type == "apps.audit").count() == 1
@@ -492,7 +493,7 @@ def test_overview_lists_apps_agents_and_events(
         row["fixable"] == 2 and row["secrets"] == 1 and row["counts"]["critical"] == 2
     )
     assert [a["name"] for a in body["outdated_agents"]] == ["old-box"]
-    assert db.get(Server, server_id).agent_version == "1.1.7"
+    assert db.get(Server, server_id).agent_version == AGENT_VERSION
 
 
 def test_cached_advisories_compare_osv_timestamps_exactly():

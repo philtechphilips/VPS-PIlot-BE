@@ -35,6 +35,17 @@ HTTP_PORT, HTTPS_PORT = (
 HOST_RE = re.compile(
     r"(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 )
+# *.example.com: every name one level under example.com. Each name gets its
+# own certificate the first time someone visits it (Caddy's on-demand TLS),
+# so no DNS-provider credentials are needed for a wildcard certificate.
+WILDCARD_RE = re.compile(r"\*\." + HOST_RE.pattern)
+# Before fetching a certificate for a new name, Caddy asks the ask endpoint
+# below; it passes the question to the app at this path (GET
+# <path>?domain=<name>, 2xx = yes), so only names the app serves get one.
+CHECK_PATH_RE = re.compile(r"/[A-Za-z0-9._~/-]{0,200}")
+# Where the proxy answers Caddy's question, inside its own container only.
+ASK_PORT = 5555
+LABEL = r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?"
 # vp-<app>:<port> on the private network, or host:<port> for native apps
 # (systemd) listening on the server itself.
 UPSTREAM_RE = re.compile(r"(vp-[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?|host):\d{1,5}")
@@ -100,12 +111,26 @@ def _sites(args: dict[str, Any]) -> list[dict[str, Any]]:
         if not isinstance(site, dict):
             raise Rejected("invalid site")
         host = site.get("host")
-        if not isinstance(host, str) or not HOST_RE.fullmatch(host) or host in seen:
+        wildcard = isinstance(host, str) and WILDCARD_RE.fullmatch(host) is not None
+        if (
+            not isinstance(host, str)
+            or not (wildcard or HOST_RE.fullmatch(host))
+            or host in seen
+        ):
             raise Rejected(f"invalid host {host!r}")
         seen.add(host)
         tls = site.get("tls")
         if tls not in ("auto", "internal", "off"):
             raise Rejected("invalid tls mode")
+        check = site.get("check")
+        if check is not None and (
+            not wildcard
+            or not isinstance(check, str)
+            or not CHECK_PATH_RE.fullmatch(check)
+        ):
+            raise Rejected("invalid check path")
+        if wildcard and site.get("redirect_to") is not None:
+            raise Rejected("a wildcard can't redirect")
         if site.get("redirect_to") is not None:
             target = site["redirect_to"]
             if not isinstance(target, str) or not HOST_RE.fullmatch(target):
@@ -116,9 +141,64 @@ def _sites(args: dict[str, Any]) -> list[dict[str, Any]]:
             if not isinstance(upstream, str) or not UPSTREAM_RE.fullmatch(upstream):
                 raise Rejected("invalid upstream")
             clean.append(
-                {"host": host, "tls": tls, "upstream": upstream, **_access(site)}
+                {
+                    "host": host,
+                    "tls": tls,
+                    "upstream": upstream,
+                    **({"check": check} if check else {}),
+                    **_access(site),
+                }
             )
     return clean
+
+
+def _dial(upstream: str, gateway: str | None) -> str:
+    """vp-<app>:<port> as is; host:<port> through the private network's
+    gateway, where native apps listen on the server itself."""
+    if upstream.startswith("host:"):
+        return f"{gateway or '172.17.0.1'}:{upstream[5:]}"
+    return upstream
+
+
+def _ask_site(
+    sites: list[dict[str, Any]], named: list[str], gateway: str | None
+) -> list[str]:
+    """The endpoint Caddy asks before it fetches a certificate on demand
+    (GET /?domain=<name>; 2xx = go ahead). Names with a site of their own
+    (`named`) are always yes. One label under a wildcard's domain is passed to
+    the app's check path, which says whether it serves that name; with no
+    check path any such name is allowed. Everything else is refused, so a
+    stranger can't make the proxy request certificates for names nobody
+    serves."""
+    lines = [f"http://:{ASK_PORT} {{", "\tbind 127.0.0.1"]
+    if named:
+        hosts = ", ".join(f'"{host}"' for host in named)
+        lines += [
+            f"\t@named expression `{{query.domain}} in [{hosts}]`",
+            "\thandle @named {",
+            "\t\trespond 200",
+            "\t}",
+        ]
+    for number, site in enumerate(sites):
+        base = re.escape(site["host"][2:]).replace("\\", "\\\\")
+        lines.append(
+            f"\t@wildcard{number} expression "
+            f'`{{query.domain}}.matches("^{LABEL}\\\\.{base}$")`'
+        )
+        lines.append(f"\thandle @wildcard{number} {{")
+        if site.get("check"):
+            # The app sees the name as the Host, like a visitor's request.
+            lines += [
+                f"\t\trewrite * {site['check']}?domain={{query.domain}}",
+                f"\t\treverse_proxy {_dial(site['upstream'], gateway)} {{",
+                "\t\t\theader_up Host {query.domain}",
+                "\t\t}",
+            ]
+        else:
+            lines.append("\t\trespond 200")
+        lines.append("\t}")
+    lines += ["\thandle {", "\t\trespond 404", "\t}", "}", ""]
+    return lines
 
 
 def render(
@@ -126,20 +206,49 @@ def render(
 ) -> str:
     """The whole Caddyfile. Inputs are validated, so plain formatting is safe.
     `gateway` is the server's address on the private network (for host:)."""
+    on_demand = [
+        s
+        for s in sites
+        if s["host"].startswith("*.") and s["tls"] == "auto" and "upstream" in s
+    ]
+    # Caddy doesn't fetch a certificate of its own for a name a wildcard site
+    # covers (app.example.com under *.example.com), and an on-demand wildcard
+    # has no certificate to lend it. So those names are fetched on demand too,
+    # and the ask endpoint always agrees to them.
+    bases = {s["host"][2:] for s in on_demand}
+    covered = {
+        s["host"]
+        for s in sites
+        if not s["host"].startswith("*.")
+        and s["tls"] == "auto"
+        and s["host"].partition(".")[2] in bases
+    }
     lines = ["# Managed by VPSPilot. Changes here are overwritten.", "{"]
     if email:
         lines.append(f"\temail {email}")
     if HTTP_PORT != 80 or HTTPS_PORT != 443:
         lines += [f"\thttp_port {HTTP_PORT}", f"\thttps_port {HTTPS_PORT}"]
+    if on_demand:
+        lines += [
+            "\ton_demand_tls {",
+            f"\t\task http://127.0.0.1:{ASK_PORT}/",
+            "\t}",
+        ]
     lines += ["}", ""]
     # Sites VPSPilot doesn't manage per app, e.g. the control plane itself
     # when this server hosts it (written by deploy/install.sh).
     lines += ["import /etc/caddy/extra/*.caddy", ""]
+    if on_demand:
+        lines += _ask_site(on_demand, sorted(covered), gateway)
     for site in sites:
         address = f"http://{site['host']}" if site["tls"] == "off" else site["host"]
         lines.append(f"{address} {{")
         if site["tls"] == "internal":
             lines.append("\ttls internal")
+        elif site in on_demand or site["host"] in covered:
+            # A certificate per name, fetched on its first visit (if the
+            # ask endpoint agrees).
+            lines += ["\ttls {", "\t\ton_demand", "\t}"]
         if "redirect_to" in site:
             scheme = "http" if site["tls"] == "off" else "https"
             lines.append(f"\tredir {scheme}://{site['redirect_to']}{{uri}} permanent")
@@ -158,9 +267,7 @@ def render(
                     "\t}",
                 ]
             lines.append("\tencode zstd gzip")
-            upstream = site["upstream"]
-            if upstream.startswith("host:"):
-                upstream = f"{gateway or '172.17.0.1'}:{upstream[5:]}"
+            upstream = _dial(site["upstream"], gateway)
             # While a deploy swaps containers, a failed dial is retried
             # (on the other container answering to the app's name).
             lines += [f"\treverse_proxy {upstream} {{", "\t\tlb_try_duration 5s", "\t}"]

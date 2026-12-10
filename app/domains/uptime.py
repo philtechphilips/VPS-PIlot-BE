@@ -99,7 +99,10 @@ def watched(db: Session) -> list[tuple[Domain, Application | None]]:
     out = []
     for domain in db.scalars(
         select(Domain).where(
-            Domain.status == "active", Domain.application_id.is_not(None)
+            Domain.status == "active",
+            Domain.application_id.is_not(None),
+            # *.example.com isn't an address to request.
+            ~Domain.hostname.startswith("*."),
         )
     ):
         out.append((domain, db.get(Application, domain.application_id)))
