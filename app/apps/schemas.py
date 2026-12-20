@@ -18,6 +18,8 @@ from app.jobs.types import (
     RelPath,
     Runtime,
     Since,
+    Worker,
+    WorkerName,
 )
 
 
@@ -82,6 +84,8 @@ class AppCreate(BaseModel):
     data_path: DataPath | None = None
     private_port: bool = False
     env: Annotated[list[EnvItem], Field(max_length=100)] = []
+    # Docker apps: queue workers, the scheduler... beside the web process.
+    workers: Annotated[list[Worker], Field(max_length=10)] = []
     deploy: bool = True
     # Deploy on every push to the branch (GitHub-linked apps only).
     auto_deploy: bool = True
@@ -108,6 +112,7 @@ class AppUpdate(BaseModel):
     private_port: bool | None = None
     # Error lines containing any of these aren't counted (App logging errors).
     error_ignore: Annotated[list[IgnoreText], Field(max_length=20)] | None = None
+    workers: Annotated[list[Worker], Field(max_length=10)] | None = None
     # Previews: pr-<n>.<preview_domain>; "" turns previews off.
     preview_domain: PreviewDomain | Literal[""] | None = None
     preview_env: Annotated[list[EnvItem], Field(max_length=50)] | None = None
@@ -124,6 +129,7 @@ class LogsRequest(BaseModel):
     lines: Annotated[int, Field(ge=1, le=1000)] = 200
     # Only lines after this timestamp (for following); RFC 3339, UTC.
     since: Since | None = None
+    worker: WorkerName | None = None  # a worker's output instead of the app's
 
 
 class LogLine(BaseModel):
@@ -203,6 +209,8 @@ class AppOut(BaseModel):
     data_path: str | None
     private_port: bool = False
     error_ignore: list[str] = []
+    workers: list[dict[str, str]] = []
+    build_plan: str | None = None
     preview_domain: str | None = None
     preview_env: list[EnvOut] = []
     preview_of: str | None = None

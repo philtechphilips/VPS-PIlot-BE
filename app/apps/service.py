@@ -31,6 +31,8 @@ ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 FIRST_HOST_PORT = 20000
 # Agents older than this only run Docker apps.
 RUNTIME_AGENT = {"systemd": (1, 1, 0), "compose": (1, 1, 0)}
+WORKERS_AGENT = (1, 1, 10)
+MAX_WORKERS = 10
 RUNTIME_LABEL = {"systemd": "systemd", "compose": "Docker Compose"}
 
 
@@ -50,6 +52,32 @@ def _check_runtime(server: Server, runtime: str) -> None:
             f"{RUNTIME_LABEL[runtime]} apps yet. Upgrade it to "
             f"{'.'.join(map(str, needed))} or later from the server's page.",
         )
+
+
+def _check_workers(server: Server, app: Application) -> None:
+    if app.workers and _version(server.agent_version) < WORKERS_AGENT:
+        raise AppError(
+            409,
+            f"{server.name}'s agent ({server.agent_version or 'unknown'}) can't run "
+            f"workers yet. Upgrade it to {'.'.join(map(str, WORKERS_AGENT))} or later "
+            "from the server's page.",
+        )
+
+
+def clean_workers(runtime: str, workers: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """Workers run beside Docker apps (a Compose app runs its own as services)."""
+    if not workers:
+        return []
+    if runtime != "docker":
+        raise AppError(
+            422,
+            "Workers run with the Docker runtime; a Compose app runs them as services",
+        )
+    names = [w["name"] for w in workers]
+    twice = next((n for n in names if names.count(n) > 1), None)
+    if twice:
+        raise AppError(422, f"There are two workers called {twice}")
+    return [{"name": w["name"], "command": w["command"]} for w in workers][:MAX_WORKERS]
 
 
 ENV_PURPOSE = "app-env"
@@ -249,6 +277,7 @@ def create_app(db: Session, server: Server, data: dict[str, Any]) -> Application
         data_path=data.get("data_path") if runtime == "docker" else None,
         private_port=bool(data.get("private_port")) and runtime != "systemd",
         env=encode_env(data.get("env") or [], []),
+        workers=clean_workers(runtime, data.get("workers") or []),
     )
     db.add(app)
     db.commit()
@@ -297,6 +326,8 @@ def update_settings(db: Session, app: Application, data: dict[str, Any]) -> Appl
         app.preview_env = encode_env(data["preview_env"], app.preview_env or [])
     if data.get("error_ignore") is not None:
         app.error_ignore = list(dict.fromkeys(data["error_ignore"]))
+    if data.get("workers") is not None:
+        app.workers = clean_workers(app.runtime, data["workers"])
     if "env" in data and data["env"] is not None:
         app.env = encode_env(data["env"], app.env or [])
     db.commit()
@@ -349,6 +380,7 @@ def _payload(
         "build_command": app.build_command,
         "start_command": app.start_command,
         "release_command": app.release_command,
+        "workers": (app.workers or []) if app.runtime == "docker" else [],
     }
     if app.runtime == "compose":
         payload["compose_file"] = app.compose_file
@@ -368,6 +400,7 @@ def _queue(
     server = db.get(Server, app.server_id)
     try:
         _check_runtime(server, app.runtime)
+        _check_workers(server, app)
     except AppError:
         db.delete(deployment)
         db.commit()
@@ -513,9 +546,10 @@ def request_logs(
     lines: int,
     since: str | None,
     request=None,
+    worker: str | None = None,
 ) -> Job:
-    """Queue a read of the app's runtime logs. Only the first read of a
-    session is audited; follow-up refreshes (with `since`) aren't."""
+    """Queue a read of the app's runtime logs (or one worker's). Only the
+    first read of a session is audited; follow-ups (with `since`) aren't."""
     server = db.get(Server, app.server_id)
     # Log reads are frequent and disposable: drop old ones.
     old = select(Job.id).where(
@@ -532,6 +566,10 @@ def request_logs(
         if not app.compose_service:
             raise AppError(409, "Deploy the app first")
         payload["service"] = app.compose_service
+    if worker:
+        if worker not in {w["name"] for w in app.workers or []}:
+            raise AppError(404, f"{app.name} has no worker called {worker}")
+        payload["worker"] = worker
     if since:
         payload["since"] = since
     try:

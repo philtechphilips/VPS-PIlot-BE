@@ -5,7 +5,8 @@ writes a Dockerfile for the stack it finds, so every app still goes through
 the same build -> candidate -> health check -> release path.
 
 Supported: Node.js (npm, pnpm, Yarn), Bun, Python (pip, Poetry, uv, Pipenv),
-Go, Rust and static sites. Users can override the build and start commands.
+Laravel, Go, Rust and static sites. Users can override the build and start
+commands.
 
 Repository content is untrusted: files are read with size limits and only
 inside the checkout, and anything copied from them into the Dockerfile is
@@ -230,20 +231,22 @@ def _procfile_web(repo: Repo) -> str | None:
     return None
 
 
-def _node(
-    repo: Repo, build: str | None, start: str | None, build_args: list[str]
-) -> Plan:
-    pkg = repo.json("package.json")
-    if pkg is None:
-        raise Unsupported("package.json couldn't be read")
-    scripts = pkg.get("scripts") if isinstance(pkg.get("scripts"), dict) else {}
-    deps = {
-        **(pkg.get("dependencies") or {}),
-        **(pkg.get("devDependencies") or {}),
-    }
+@dataclass
+class _Toolchain:
+    manager: str  # npm | pnpm | yarn | bun
+    manager_version: str
+    base: str  # the image to build with
+    label: str  # "Node 22" or "Bun"
+    install: str
+    run: str  # "npm run" ...
+    setup: list[str]  # Dockerfile lines installing the package manager
+
+
+def _toolchain(repo: Repo, pkg: dict) -> _Toolchain:
+    """How to install the project's dependencies (Node.js apps, and the
+    asset build of PHP apps)."""
     manager = _node_manager(repo, pkg)
     manager_version = _pnpm_version(repo, pkg) if manager == "pnpm" else ""
-    framework = _node_framework(deps)
     run = {"npm": "npm run", "pnpm": "pnpm run", "yarn": "yarn run", "bun": "bun run"}[
         manager
     ]
@@ -255,7 +258,7 @@ def _node(
             if (repo.exists("bun.lockb") or repo.exists("bun.lock"))
             else "bun install"
         )
-        version_label = "Bun"
+        label = "Bun"
     else:
         engines = pkg.get("engines") if isinstance(pkg.get("engines"), dict) else {}
         version = _version(
@@ -271,7 +274,7 @@ def _node(
         if not version.isdigit() or int(version) < 18:
             version = NODE_DEFAULT
         base = f"node:{version}-bookworm-slim"
-        version_label = f"Node {version}"
+        label = f"Node {version}"
         install = {
             "npm": "npm ci"
             if repo.exists("package-lock.json") or repo.exists("npm-shrinkwrap.json")
@@ -290,6 +293,37 @@ def _node(
     # "prepare" script) even when the app's NODE_ENV is production, which
     # would make the package manager skip them. Git hooks are pointless here.
     install = f"HUSKY=0 NODE_ENV=development {install}"
+
+    setup = []
+    if manager == "pnpm":
+        pnpm = manager_version or "latest"
+        setup.append(f"RUN {_sh(f'npm install -g pnpm@{pnpm}')}")
+    elif manager == "yarn":
+        setup.append("RUN corepack enable")
+    return _Toolchain(manager, manager_version, base, label, install, run, setup)
+
+
+def _node(
+    repo: Repo, build: str | None, start: str | None, build_args: list[str]
+) -> Plan:
+    pkg = repo.json("package.json")
+    if pkg is None:
+        raise Unsupported("package.json couldn't be read")
+    scripts = pkg.get("scripts") if isinstance(pkg.get("scripts"), dict) else {}
+    deps = {
+        **(pkg.get("dependencies") or {}),
+        **(pkg.get("devDependencies") or {}),
+    }
+    tools = _toolchain(repo, pkg)
+    manager, manager_version, base, version_label, install, run = (
+        tools.manager,
+        tools.manager_version,
+        tools.base,
+        tools.label,
+        tools.install,
+        tools.run,
+    )
+    framework = _node_framework(deps)
 
     build_cmd = build or (f"{run} build" if "build" in scripts else None)
 
@@ -354,11 +388,7 @@ def _node(
         "WORKDIR /app",
         "ENV HOST=0.0.0.0 HOSTNAME=0.0.0.0 NEXT_TELEMETRY_DISABLED=1 NUXT_TELEMETRY_DISABLED=1",
     ]
-    if manager == "pnpm":
-        pnpm = manager_version or "latest"
-        lines.append(f"RUN {_sh(f'npm install -g pnpm@{pnpm}')}")
-    elif manager == "yarn":
-        lines.append("RUN corepack enable")
+    lines += tools.setup
     if serve_static:
         lines.append(f"RUN {_sh('npm install -g serve@14')}")
     text = "\n".join(lines) + "\n" + _args(build_args)
@@ -658,6 +688,174 @@ def _rust(
 
 
 # ---------------------------------------------------------------------------
+# Laravel (PHP)
+# ---------------------------------------------------------------------------
+
+PHP_DEFAULT = "8.4"
+PHP_VERSIONS = ("8.2", "8.3", "8.4", "8.5", "8.6")
+# What Laravel apps and their usual packages need: databases, Redis queues
+# and caches, images, archives, money maths. pcntl lets queue workers time
+# jobs out and stop gracefully.
+PHP_EXTENSIONS = (
+    "bcmath", "exif", "gd", "intl", "opcache", "pcntl",
+    "pdo_mysql", "pdo_pgsql", "redis", "zip",
+)  # fmt: skip
+# Compiled into the PHP images already.
+PHP_BUILTIN = {
+    "ctype", "curl", "dom", "fileinfo", "filter", "hash", "iconv", "json",
+    "libxml", "mbstring", "mysqlnd", "openssl", "pcre", "pdo", "pdo_sqlite",
+    "phar", "posix", "readline", "reflection", "session", "simplexml",
+    "sodium", "spl", "sqlite3", "standard", "tokenizer", "xml", "xmlreader",
+    "xmlwriter", "zlib",
+}  # fmt: skip
+SAFE_EXT = re.compile(r"^[a-z][a-z0-9_]{1,30}$")
+
+
+def _minor(version: str) -> tuple[int, int]:
+    major, minor = version.split(".")
+    return int(major), int(minor)
+
+
+def _php_allowed(alternative: str) -> set[str]:
+    """The supported PHP versions one constraint (no "|") allows."""
+    allowed = set(PHP_VERSIONS)
+    for token in re.split(r"[,\s]+", alternative.strip()):
+        match = re.fullmatch(
+            r"(\^|>=|>|<=|<|~|==|=)?v?(\d+)\.(\d+)(?:\.(\d+|\*|x))?", token
+        )
+        if not match:
+            continue  # "*", "@stable"... allow anything
+        op, major, minor, patch = match.groups()
+        v = (int(major), int(minor))
+        if op == "^" or (op == "~" and patch is None):
+            allowed = {x for x in allowed if _minor(x) >= v and _minor(x)[0] == v[0]}
+        elif op in (">=", ">"):
+            allowed = {x for x in allowed if _minor(x) >= v}
+        elif op == "<":
+            allowed = {x for x in allowed if _minor(x) < v}
+        elif op == "<=":
+            allowed = {x for x in allowed if _minor(x) <= v}
+        else:  # "8.3", "~8.2.0", "8.2.*": that minor only
+            allowed = {x for x in allowed if _minor(x) == v}
+    return allowed
+
+
+def _php_version(constraint: str) -> str:
+    """The PHP to run for composer.json's "php" constraint: the default when
+    it's allowed, else the newest allowed below it, else the lowest allowed."""
+    if not constraint.strip():
+        return PHP_DEFAULT
+    allowed: set[str] = set()
+    for alternative in constraint.split("|"):
+        if alternative.strip():
+            allowed |= _php_allowed(alternative)
+    if PHP_DEFAULT in allowed:
+        return PHP_DEFAULT
+    below = [v for v in allowed if _minor(v) < _minor(PHP_DEFAULT)]
+    if below:
+        return max(below, key=_minor)
+    if allowed:
+        return min(allowed, key=_minor)
+    # Nothing supported fits: the closest end of what is.
+    named = re.findall(r"(\d+)\.(\d+)", constraint)
+    newer = named and min((int(a), int(b)) for a, b in named) > _minor(PHP_VERSIONS[-1])
+    return PHP_VERSIONS[-1] if newer else PHP_VERSIONS[0]
+
+
+def _laravel(
+    repo: Repo, build: str | None, start: str | None, build_args: list[str]
+) -> Plan:
+    composer = repo.json("composer.json")
+    if composer is None:
+        raise Unsupported("composer.json couldn't be read")
+    require = composer.get("require")
+    require = require if isinstance(require, dict) else {}
+    php = _php_version(str(require.get("php") or ""))
+    framework = re.search(r"\d+", str(require.get("laravel/framework") or ""))
+    label = f"Laravel {framework.group(0)}" if framework else "Laravel"
+    extensions = {*PHP_EXTENSIONS}
+    for name in require:
+        ext = str(name).lower().removeprefix("ext-")
+        if str(name).lower().startswith("ext-") and SAFE_EXT.fullmatch(ext):
+            extensions.add(ext)
+    extensions -= PHP_BUILTIN
+
+    pkg = repo.json("package.json") if repo.exists("package.json") else None
+    scripts = pkg.get("scripts") if pkg and isinstance(pkg.get("scripts"), dict) else {}
+    tools = _toolchain(repo, pkg) if pkg is not None else None
+    # The build command is the asset build (Vite): with Node when the project
+    # has a package.json, otherwise in the PHP image.
+    assets = build or (f"{tools.run} build" if tools and "build" in scripts else None)
+
+    text = f"FROM dunglas/frankenphp:1-php{php}-bookworm AS php\n"
+    text += "WORKDIR /app\n"
+    # Logs to the container's output, so they show in VPSPilot; the app's own
+    # variables still win over these.
+    text += "ENV APP_ENV=production LOG_CHANNEL=stderr COMPOSER_ALLOW_SUPERUSER=1 COMPOSER_NO_INTERACTION=1\n"
+    text += f"RUN install-php-extensions {' '.join(sorted(extensions))}\n"
+    text += "COPY --from=composer:2 /usr/bin/composer /usr/bin/composer\n"
+    text += _args(build_args)
+    text += "COPY . .\n"
+    text += f"RUN {_sh('composer install --no-dev --prefer-dist --optimize-autoloader --no-progress')}\n"
+    if assets and tools:
+        # Vite configs may import from vendor/ (Livewire, Filament...), so the
+        # asset build gets the whole project, dependencies installed.
+        text += f"\nFROM {tools.base} AS assets\nWORKDIR /app\n"
+        text += "".join(f"{line}\n" for line in tools.setup)
+        text += _args(build_args)
+        text += "COPY --from=php /app /app\n"
+        text += f"RUN {_sh(tools.install)}\n"
+        text += f"RUN {_sh(assets)}\n"
+        text += "\nFROM php\nCOPY --from=assets /app/public /app/public\n"
+    elif assets:
+        text += f"RUN {_sh(assets)}\n"
+    # Uploads in storage/app/public are served at /storage (what
+    # `php artisan storage:link` does), and PHP runs unprivileged, owning only
+    # what it writes to.
+    prepare = (
+        "[ -e public/storage ] || ln -s ../storage/app/public public/storage; "
+        "chown -R www-data:www-data storage bootstrap/cache /data/caddy /config/caddy"
+    )
+    text += f"RUN {_sh(prepare)}\n"
+    # The base image's check probes Caddy's admin port, unused here, so every
+    # container would read "unhealthy"; VPSPilot checks the health path itself.
+    text += "HEALTHCHECK NONE\n"
+    text += "USER www-data\n"
+    # The variables only exist at runtime, so the config and route caches are
+    # built when the container starts; a failure only costs speed.
+    serve = (
+        "php artisan optimize || php artisan optimize:clear; "
+        'exec frankenphp php-server --root public/ --listen ":${PORT:-8000}"'
+    )
+    text += f"CMD {_sh(start or serve)}\n"
+
+    notes = []
+    bootstrap = repo.read("bootstrap/app.php") or ""
+    proxies = repo.read("app/Http/Middleware/TrustProxies.php") or ""
+    if "withMiddleware" in bootstrap and "trustProxies" not in bootstrap:
+        notes.append(
+            "Laravel doesn't trust VPSPilot's proxy, so behind your domain's HTTPS it "
+            "builds http:// links. In bootstrap/app.php, inside withMiddleware(), add "
+            "$middleware->trustProxies(at: '*');"
+        )
+    elif re.search(r"protected \$proxies\s*;", proxies):
+        notes.append(
+            "Laravel doesn't trust VPSPilot's proxy, so behind your domain's HTTPS it "
+            "builds http:// links. In app/Http/Middleware/TrustProxies.php, set "
+            "protected $proxies = '*';"
+        )
+    return Plan(
+        stack=f"{label} · PHP {php}",
+        dockerfile=text,
+        notes=notes,
+        kind="php",
+        version=php,
+        build=assets,
+        start=start or serve,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Static sites
 # ---------------------------------------------------------------------------
 
@@ -683,6 +881,15 @@ def plan(
     """Pick a stack for the checkout at `root` and write its Dockerfile."""
     repo = Repo(root)
     args = build_args or []
+    # Before package.json: Laravel projects have one too, for Vite.
+    if repo.exists("composer.json"):
+        if repo.exists("artisan"):
+            return _laravel(repo, build_command, start_command, args)
+        raise Unsupported(
+            "This is a PHP project, and VPSPilot builds Laravel ones (composer.json "
+            "with artisan) by itself. Add a Dockerfile for this one, or deploy a "
+            "container image."
+        )
     if repo.exists("package.json"):
         return _node(repo, build_command, start_command, args)
     if any(
@@ -707,7 +914,7 @@ def plan(
         return _python(repo, build_command, start_command, args)
     found = ", ".join(repo.listdir(".")[:12]) or "nothing"
     raise Unsupported(
-        "No Dockerfile, and this doesn't look like a Node.js, Bun, Python, Go, Rust or static "
+        "No Dockerfile, and this doesn't look like a Node.js, Bun, Python, Laravel, Go, Rust or static "
         f"site project (found: {found}). Add a Dockerfile or deploy a container image."
     )
 
@@ -715,6 +922,12 @@ def plan(
 def explain(tail: list[str]) -> str | None:
     """What to do about a known install failure, from the build's last lines."""
     text = "\n".join(tail)
+    if re.search(r"requires php [^ ]+ but your php version", text):
+        return (
+            "Composer needs a different PHP than the one picked from composer.json. "
+            'Set "php" in its "require" to the version you develop with (for '
+            "example ^8.3) and deploy again"
+        )
     if "ERR_PNPM_IGNORED_BUILDS" in text:
         return (
             "pnpm stopped because some dependencies have build scripts that "

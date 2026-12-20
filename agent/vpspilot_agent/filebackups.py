@@ -192,7 +192,8 @@ def _control(app: str, runtime: str, action: str) -> None:
     elif runtime == "compose":
         d._run(["docker", "compose", "-p", f"vp-{app}", action], timeout=300)
     else:
-        d._run(["docker", action, f"vp-{app}"], timeout=120)
+        # Workers write to the same files: pause them too.
+        d._run(["docker", action, f"vp-{app}", *d.worker_containers(app)], timeout=120)
 
 
 def _empty(root: str) -> None:

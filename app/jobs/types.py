@@ -135,6 +135,15 @@ Runtime = Literal["docker", "systemd", "compose"]
 ComposeService = Annotated[
     str, StringConstraints(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$")
 ]
+WorkerName = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]{0,29}$")]
+
+
+class Worker(Strict):
+    """A long-running process beside a Docker app (a queue worker, the
+    scheduler...): the app's image with another command."""
+
+    name: WorkerName
+    command: Command
 
 
 class AppDeployPayload(Strict):
@@ -173,6 +182,7 @@ class AppDeployPayload(Strict):
     build_command: Command | None = None
     start_command: Command | None = None
     release_command: Command | None = None
+    workers: Annotated[list[Worker], Field(max_length=10)] = []
 
 
 class AppExecPayload(Strict):
@@ -204,6 +214,7 @@ class AppLogsPayload(Strict):
     since: Since | None = None
     runtime: Runtime = "docker"
     service: ComposeService | None = None  # the public service of a Compose app
+    worker: WorkerName | None = None  # one of a Docker app's workers instead
 
 
 # ---------------------------------------------------------------------------

@@ -79,6 +79,7 @@ def _app_out(db, app: Application) -> AppOut:
         data_path=app.data_path,
         private_port=bool(app.private_port),
         error_ignore=app.error_ignore or [],
+        workers=app.workers or [],
         preview_domain=app.preview_domain,
         preview_env=[
             EnvOut(
@@ -99,6 +100,15 @@ def _app_out(db, app: Application) -> AppOut:
         if app.preview_domain
         else [],
         env=[EnvOut(**e) for e in service.env_for_display(app)],
+        # What the agent detected, e.g. "Laravel 13 · PHP 8.4": live first.
+        build_plan=next(
+            (
+                (d.spec or {}).get("build_plan")
+                for d in (current, latest)
+                if d and (d.spec or {}).get("build_plan")
+            ),
+            None,
+        ),
         current_deployment=_deployment_out(db, current, app) if current else None,
         latest_deployment=_deployment_out(db, latest, app) if latest else None,
         created_at=app.created_at,
@@ -306,7 +316,7 @@ def request_logs(
     actor, label = audit.user_actor(user)
     try:
         job = service.request_logs(
-            db, app, actor, label, body.lines, body.since, request
+            db, app, actor, label, body.lines, body.since, request, body.worker
         )
     except service.AppError as error:
         _raise(error)

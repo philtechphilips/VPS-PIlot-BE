@@ -75,6 +75,9 @@ class Application(Base):
     # Error lines containing any of these (case-insensitive) aren't counted
     # by the agent for the App logging errors rule.
     error_ignore: Mapped[list[str]] = mapped_column(JSON, default=list)
+    # Docker apps: [{"name", "command"}] run beside the web container from
+    # the same image (queue workers, the scheduler...). Restarted each deploy.
+    workers: Mapped[list[dict[str, str]]] = mapped_column(JSON, default=list)
     # Preview deployments: each same-repo pull request gets its own copy at
     # pr-<n>.<preview_domain>, with preview_env overriding the app's env.
     preview_domain: Mapped[str | None] = mapped_column(String(200))

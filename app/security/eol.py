@@ -21,6 +21,8 @@ REFRESH = timedelta(days=1)
 PRODUCTS = {
     "nodejs": ("nodejs", "Node.js"),
     "python": ("python", "Python"),
+    "php": ("php", "PHP"),
+    "laravel": ("laravel", "Laravel"),
     "debian": ("debian", "Debian"),
     "ubuntu": ("ubuntu", "Ubuntu"),
     "alpine": ("alpine-linux", "Alpine"),
@@ -44,6 +46,10 @@ def runtimes_from_plan(plan: str | None) -> list[tuple[str, str]]:
         out.append(("nodejs", m.group(1)))
     if m := re.search(r"\bPython (\d\.\d{1,2})\b", plan):
         out.append(("python", m.group(1)))
+    if m := re.search(r"\bPHP (\d\.\d{1,2})\b", plan):
+        out.append(("php", m.group(1)))
+    if m := re.search(r"\bLaravel (\d{1,3})\b", plan):
+        out.append(("laravel", m.group(1)))
     return out
 
 

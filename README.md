@@ -10,8 +10,8 @@ VPSPilot is open source under the [Apache License 2.0](LICENSE).
 
 - **Servers**: live metrics, OS updates, disk and security checks, logs.
 - **Deployments**: Docker, Compose or systemd apps from GitHub or any Git URL,
-  with builds detected for Node.js, Bun, Python, Go, Rust and static sites,
-  preview deployments, rollbacks, cron jobs and moves between servers.
+  with builds detected for Node.js, Bun, Python, Laravel, Go, Rust and static sites,
+  preview deployments, rollbacks, workers, cron jobs and moves between servers.
 - **Databases**: PostgreSQL, MySQL, MariaDB and Redis, with a query editor,
   users and encrypted backups to S3, R2, Backblaze or Google Drive.
 - **Domains**: HTTPS through Caddy, password and IP protection, public status

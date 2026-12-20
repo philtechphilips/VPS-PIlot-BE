@@ -404,3 +404,95 @@ def test_node_builds_get_dev_dependencies_even_in_production(tmp_path):
     plan = buildpacks.plan(str(tmp_path), build_args=["NODE_ENV"])
     assert plan.install == "HUSKY=0 NODE_ENV=development npm ci --include=dev"
     assert "ARG NODE_ENV" in plan.dockerfile
+
+
+# ---------------------------------------------------------------------------
+# Laravel
+# ---------------------------------------------------------------------------
+
+LARAVEL = {
+    "composer.json": json.dumps(
+        {
+            "require": {
+                "php": "^8.3",
+                "laravel/framework": "^13.0",
+                "ext-imagick": "*",
+                "ext-mbstring": "*",
+            }
+        }
+    ),
+    "artisan": "#!/usr/bin/env php\n",
+    "package.json": pkg(scripts={"build": "vite build"}, devDependencies={"vite": "7"}),
+    "package-lock.json": "{}",
+    "bootstrap/app.php": "<?php\nreturn Application::configure()\n"
+    "    ->withMiddleware(function ($middleware) {})\n    ->create();\n",
+}
+
+
+def test_laravel_is_built_with_php_and_its_assets(tmp_path):
+    plan = buildpacks.plan(make(tmp_path, LARAVEL))
+    text = plan.dockerfile
+    assert plan.stack == "Laravel 13 · PHP 8.4" and plan.kind == "php"
+    assert text.startswith("FROM dunglas/frankenphp:1-php8.4-bookworm AS php\n")
+    install = next(x for x in text.splitlines() if x.startswith("RUN install-php"))
+    # The project's own extensions, minus the ones PHP already has.
+    assert "imagick" in install and "pdo_pgsql" in install and "mbstring" not in install
+    assert "FROM node:22-bookworm-slim AS assets" in text
+    assert "COPY --from=assets /app/public /app/public" in text
+    assert runs(text)[:2] == [
+        "composer install --no-dev --prefer-dist --optimize-autoloader --no-progress",
+        "HUSKY=0 NODE_ENV=development npm ci --include=dev",
+    ]
+    assert "npm run build" in runs(text)
+    assert "USER www-data" in text and "HEALTHCHECK NONE" in text
+    assert cmd_of(text).endswith(
+        'frankenphp php-server --root public/ --listen ":${PORT:-8000}"'
+    )
+    # Laravel 11+ that doesn't trust the proxy builds http:// links behind HTTPS.
+    assert len(plan.notes) == 1 and "trustProxies" in plan.notes[0]
+
+
+def test_laravel_wins_over_its_package_json_and_takes_overrides(tmp_path):
+    files = {
+        "composer.json": json.dumps({"require": {"php": "~8.2.0"}}),
+        "artisan": "",
+        "bootstrap/app.php": "->withMiddleware(fn ($m) => $m->trustProxies(at: '*'))",
+    }
+    octane = "php artisan octane:start --server=frankenphp --port=$PORT"
+    plan = buildpacks.plan(make(tmp_path, files), start_command=octane)
+    assert plan.stack == "Laravel · PHP 8.2" and plan.notes == []
+    assert "AS assets" not in plan.dockerfile and cmd_of(plan.dockerfile) == octane
+
+
+@pytest.mark.parametrize(
+    ("constraint", "version"),
+    [
+        ("^8.2", "8.4"),
+        (">=8.1", "8.4"),
+        ("~8.2.0", "8.2"),
+        ("8.3.*", "8.3"),
+        (">=8.1 <8.4", "8.3"),
+        ("^8.5", "8.5"),
+        ("^7.4 || ^8.1", "8.4"),
+        ("^7.4", "8.2"),
+        ("^8.6", "8.6"),
+        ("^9.0", "8.6"),
+        ("", "8.4"),
+    ],
+)
+def test_php_version_follows_composer_json(constraint, version):
+    assert buildpacks._php_version(constraint) == version
+
+
+def test_php_projects_other_than_laravel_need_a_dockerfile(tmp_path):
+    root = make(tmp_path, {"composer.json": "{}", "package.json": pkg(main="x.js")})
+    with pytest.raises(buildpacks.Unsupported, match="Laravel"):
+        buildpacks.plan(root)
+
+
+def test_explains_composer_wanting_another_php():
+    tail = [
+        "Root composer.json requires php ^8.3 but your php version (8.2.28) "
+        "does not satisfy that requirement."
+    ]
+    assert "composer.json" in buildpacks.explain(tail)

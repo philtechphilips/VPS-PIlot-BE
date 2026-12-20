@@ -44,6 +44,7 @@ REF_RE = re.compile(r"^[A-Za-z0-9._/][A-Za-z0-9._/-]{0,199}$")
 IMAGE_RE = re.compile(r"^[a-z0-9][a-z0-9._/:@-]{0,299}$")
 PATH_RE = re.compile(r"^[A-Za-z0-9._-][A-Za-z0-9._/-]{0,199}$")
 SERVICE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$")
+WORKER_RE = re.compile(r"^[a-z][a-z0-9-]{0,29}$")
 RUNTIMES = ("docker", "systemd", "compose")
 HEALTH_RE = re.compile(r"^/[A-Za-z0-9._~/?=&%-]{0,199}$")
 CPUS_RE = re.compile(r"^\d{1,2}(\.\d{1,2})?$")
@@ -52,6 +53,9 @@ DATA_PATH_RE = re.compile(r"^/[A-Za-z0-9._-][A-Za-z0-9._/-]{0,198}$")
 MEMORY_RE = re.compile(r"^\d{1,6}[kmg]$")
 ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 MAX_COMMAND = 500
+MAX_WORKERS = 10
+# A worker finishing its current job (Laravel's queue:work stops on SIGTERM).
+WORKER_STOP_SECONDS = 30
 # GitHub tokens are long (hundreds of chars) and may contain "." and "-".
 # The token reaches git base64-encoded via environment config, never a shell.
 GIT_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.-]{20,2048}$")
@@ -163,6 +167,28 @@ def validate(args: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(secret_keys, list) or not all(k in env for k in secret_keys):
         raise Rejected("invalid secret keys")
     cpus, memory = args.get("cpus"), args.get("memory")
+    workers = args.get("workers") or []
+    if not isinstance(workers, list) or len(workers) > MAX_WORKERS:
+        raise Rejected("invalid workers")
+    clean_workers: list[dict[str, str]] = []
+    for worker in workers:
+        if not isinstance(worker, dict):
+            raise Rejected("invalid worker")
+        name = _match(WORKER_RE, worker.get("name"), "worker name")
+        command = worker.get("command")
+        if (
+            not isinstance(command, str)
+            or not command.strip()
+            or len(command) > MAX_COMMAND
+            or "\n" in command
+            or "\r" in command
+        ):
+            raise Rejected(f"invalid command for worker {name}")
+        if any(w["name"] == name for w in clean_workers):
+            raise Rejected(f"worker {name} is listed twice")
+        clean_workers.append({"name": name, "command": command.strip()})
+    if clean_workers and runtime != "docker":
+        raise Rejected("workers need the docker runtime")
     data_path = args.get("data_path")
     if data_path is not None and (
         not isinstance(data_path, str)
@@ -199,6 +225,7 @@ def validate(args: dict[str, Any]) -> dict[str, Any]:
         "private_port": args.get("private_port") is True,
         "env": dict(env),
         "secret_keys": list(secret_keys),
+        "workers": clean_workers,
         **commands,
         "git_token": git_token,
     }
@@ -614,6 +641,22 @@ def _build(spec: dict[str, Any], workdir: str, sha: str, emit: Emit) -> tuple[st
         emit("step", f"No Dockerfile found: detected {plan.stack}")
         for line in plan.dockerfile.splitlines():
             emit("output", f"  {line}")
+        for note in plan.notes:
+            emit("warn", note)
+        if plan.kind == "php":
+            if not spec["env"].get("APP_KEY"):
+                emit(
+                    "warn",
+                    "Laravel needs an APP_KEY: run `php artisan key:generate --show` "
+                    "and add the result to the app's variables, as a secret.",
+                )
+            if not spec["workers"]:
+                emit(
+                    "info",
+                    "Queue workers and the scheduler run beside the app as workers "
+                    "(php artisan queue:work, php artisan schedule:work): add them "
+                    "in the app's settings.",
+                )
     # The deployment id keeps each build distinct for rollbacks, even when
     # settings changed but the commit didn't.
     image = f"{IMAGE_PREFIX}/{spec['app']}:{sha[:12]}-{spec['deployment_id'][:6]}"
@@ -814,6 +857,7 @@ def deploy(args: dict[str, Any], emit: Emit) -> dict[str, Any]:
             )
         if had_live:
             _remove(previous)
+        _start_workers(spec, image, env_file, say, redact)
         _prune_images(app, image)
         say("step", f"Live on port {spec['host_port']}")
         return {
@@ -870,6 +914,79 @@ def run_release_command(
             f"The release command failed (exit {code}){detail}. "
             "Nothing was released; the live version is unchanged."
         )
+
+
+def worker_containers(app: str) -> list[str]:
+    code, out = _run(
+        [
+            "docker", "ps", "-a",
+            "--filter", f"label=vpspilot.app={app}",
+            "--filter", "label=vpspilot.worker",
+            "--format", "{{.Names}}",
+        ],
+        timeout=15,
+    )  # fmt: skip
+    return out.split() if code == 0 else []
+
+
+def _start_workers(
+    spec: dict[str, Any], image: str, env_file: str, say: Emit, redact: Redactor
+) -> None:
+    """Workers (queue consumers, the scheduler...) run the released image
+    beside the app, one container each, with its variables and data folder;
+    Docker restarts them if they stop. The previous ones get to finish their
+    current job first. A worker that won't run doesn't undo the release: the
+    app itself is already live."""
+    app = spec["app"]
+    old = worker_containers(app)
+    if old:
+        say("step", "Stopping the previous workers")
+        _run(
+            ["docker", "stop", "-t", str(WORKER_STOP_SECONDS), *old],
+            timeout=WORKER_STOP_SECONDS + 60,
+        )
+        for name in old:
+            _remove(name)
+    started = []
+    for worker in spec["workers"]:
+        name = f"vp-{app}-worker-{worker['name']}"
+        cmd = [
+            "docker", "run", "-d", "--name", name,
+            "--restart", "unless-stopped",
+            # An image's HEALTHCHECK probes the web process, which a worker isn't.
+            "--no-healthcheck",
+            "--network", NETWORK,
+            "--env-file", env_file,
+            "--label", f"vpspilot.app={app}",
+            "--label", f"vpspilot.deployment={spec['deployment_id']}",
+            "--label", f"vpspilot.worker={worker['name']}",
+            "--log-opt", "max-size=10m",
+            "--log-opt", "max-file=3",
+            *_data_mount(spec),
+        ]  # fmt: skip
+        if spec["cpus"]:
+            cmd += ["--cpus", spec["cpus"]]
+        if spec["memory"]:
+            cmd += ["--memory", spec["memory"]]
+        code, out = _run([*cmd, image, "sh", "-c", worker["command"]])
+        if code != 0:
+            say(
+                "warn",
+                f"Worker {worker['name']} didn't start: {_docker_error(redact(out))}",
+            )
+            continue
+        started.append((worker["name"], name))
+        say("step", f"Started worker {worker['name']}: {worker['command']}")
+    if started:
+        time.sleep(3)  # long enough to catch a command that exits at once
+    for label, name in started:
+        if not _running(name):
+            say(
+                "warn",
+                f"Worker {label} stopped right after starting (Docker keeps "
+                "restarting it). Its output:",
+            )
+            _container_logs(name, say, redact)
 
 
 def _hand_over(candidate: str, live: str) -> bool:
@@ -1000,6 +1117,8 @@ def app_logs(args: dict[str, Any]) -> dict[str, Any]:
     if runtime == "compose":
         service = _match(SERVICE_RE, args.get("service"), "service")
         name = f"vp-{app}-{service}-1"
+    elif args.get("worker") is not None:
+        name = f"vp-{app}-worker-{_match(WORKER_RE, args.get('worker'), 'worker')}"
     code, out = _run(
         [
             "docker",

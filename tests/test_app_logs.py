@@ -45,6 +45,7 @@ def test_read_runtime_logs(client, admin_headers, db: Session):
         "since": None,
         "runtime": "docker",
         "service": None,
+        "worker": None,
     }
     client.post(
         f"/agent/v1/jobs/{job['id']}/complete",
