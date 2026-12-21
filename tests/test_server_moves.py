@@ -43,7 +43,7 @@ def _claim(client, agent):
         complete(client, agent, job["id"])
 
 
-def _server(db: Session, server_id: str, ip: str, version="1.1.13") -> None:
+def _server(db: Session, server_id: str, ip: str, version="1.1.14") -> None:
     _agent(db, server_id, version)
     server = db.get(Server, server_id)
     server.ip_addresses = [ip, "10.0.0.5"]
@@ -101,30 +101,12 @@ def _prepare(
     assert job["payload"]["sites"][0]["upstream"] == "vp-shop:3000"
     complete(client, dst_agent, job["id"])
 
-    # The old server's git login goes along first, so the new one can fetch
-    # the same repositories.
-    job = _claim(client, src_agent)
-    assert job["type"] == "move.pack" and job["payload"]["kind"] == "git"
-    upload = client.put(
-        f"/agent/v1/jobs/{job['id']}/artifact", content=b"login", headers=src_agent
-    )
-    assert upload.status_code == 202, upload.text
-    complete(client, src_agent, job["id"])
-    git_pack = job["id"]
-    job = _claim(client, dst_agent)
-    assert job["type"] == "move.unpack" and job["payload"]["kind"] == "git"
-    assert job["payload"]["from_job"] == git_pack
-    got = client.get(f"/agent/v1/jobs/{job['id']}/artifact", headers=dst_agent)
-    assert got.content == b"login"
-    complete(client, dst_agent, job["id"], result={"settings": 1, "logins": 1})
-    assert not artifacts.exists(f"{git_pack}.out")
-
     # The image the Docker app runs is copied over as it is...
     job = _claim(client, src_agent)
     assert job["type"] == "move.pack"
     assert job["payload"] == {
         "kind": "image", "name": None, "app": "shop", "runtime": "docker",
-        "image": "vpspilot/shop:old", "restart": True,
+        "image": "vpspilot/shop:old", "commit": None, "restart": True,
     }  # fmt: skip
     if image_copies:
         upload = client.put(
@@ -145,6 +127,18 @@ def _prepare(
         # ...or, if that fails, built ahead on the new server at the live
         # commit, with its variables.
         finish(client, src_agent, job["id"], ok=False, error="no space left")
+        # Its code at the live commit comes along, so the new server needn't
+        # reach the repository...
+        job = _claim(client, src_agent)
+        assert job["type"] == "move.pack" and job["payload"]["kind"] == "source"
+        assert job["payload"]["commit"] == "c" * 40
+        client.put(
+            f"/agent/v1/jobs/{job['id']}/artifact", content=b"code", headers=src_agent
+        )
+        complete(client, src_agent, job["id"])
+        job = _claim(client, dst_agent)
+        assert job["type"] == "move.unpack" and job["payload"]["kind"] == "source"
+        complete(client, dst_agent, job["id"], result={"commit": "c" * 40})
         job = _claim(client, dst_agent)
         assert job["type"] == "app.deploy" and job["payload"]["build_only"] is True
         assert job["payload"]["source"]["ref"] == "c" * 40
@@ -197,7 +191,7 @@ def test_a_whole_server_moves(client, admin_headers, db: Session):
     assert job["type"] == "move.pack"
     assert job["payload"] == {
         "kind": "database", "name": "main", "app": None, "runtime": "docker",
-        "image": None, "restart": False,
+        "image": None, "commit": None, "restart": False,
     }  # fmt: skip
     upload = client.put(
         f"/agent/v1/jobs/{job['id']}/artifact", content=b"volume", headers=src_agent
@@ -330,9 +324,9 @@ def test_what_stops_a_move(client, admin_headers, db: Session):
     refused = client.post(
         f"{SERVERS}/{src}/move", json={"target_server_id": dst}, headers=admin_headers
     )
-    assert refused.status_code == 409 and "1.1.13" in refused.json()["detail"]
+    assert refused.status_code == 409 and "1.1.14" in refused.json()["detail"]
 
-    _agent(db, dst, "1.1.13")
+    _agent(db, dst, "1.1.14")
     target = db.get(Server, dst)
     target.arch = "aarch64"
     db.commit()
@@ -424,3 +418,65 @@ def test_heartbeat_records_the_public_address(client, admin_headers, db: Session
     server = db.get(Server, server_id)
     db.refresh(server)
     assert server.public_ip == "52.1.2.3"  # a private one isn't public
+
+
+def test_apps_built_there_get_their_code_from_the_old_server(
+    client, admin_headers, db: Session
+):
+    """A systemd app is built on the new server at the switch: its code at
+    the live commit comes from the old server, not the repository."""
+    app, instance, src, src_agent, dst, dst_agent = _setup(client, admin_headers, db)
+    row = db.get(Application, app["id"])
+    row.runtime = "systemd"
+    db.get(Deployment, row.current_deployment_id).image_ref = None
+    db.commit()
+    started = client.post(
+        f"{SERVERS}/{src}/move", json={"target_server_id": dst}, headers=admin_headers
+    )
+    assert started.status_code == 202, started.text
+
+    def upload(job):
+        client.put(
+            f"/agent/v1/jobs/{job['id']}/artifact", content=b"x", headers=src_agent
+        )
+        complete(client, src_agent, job["id"])
+
+    complete(client, src_agent, _claim(client, src_agent)["id"])  # proxy
+    complete(client, dst_agent, _claim(client, dst_agent)["id"])  # proxy
+    job = _claim(client, src_agent)
+    assert job["type"] == "move.pack"
+    assert job["payload"] == {
+        "kind": "source", "name": None, "app": "shop", "runtime": "systemd",
+        "image": None, "commit": "c" * 40, "restart": True,
+    }  # fmt: skip
+    upload(job)
+    job = _claim(client, dst_agent)
+    assert job["type"] == "move.unpack" and job["payload"]["kind"] == "source"
+    assert job["payload"]["commit"] == "c" * 40
+    complete(client, dst_agent, job["id"], result={"commit": "c" * 40})
+    job = _claim(client, dst_agent)
+    assert job["type"] == "proxy.status"
+    finish(
+        client, dst_agent, job["id"],
+        output={"running": True,
+                "certificates": [{"host": "shop.example.com", "ok": True}]},
+    )  # fmt: skip
+    assert _move(client, admin_headers, src)["status"] == "switching"
+
+    complete(client, src_agent, _claim(client, src_agent)["id"])  # stop
+    upload(_claim(client, src_agent))  # the database
+    complete(client, dst_agent, _claim(client, dst_agent)["id"])
+    job = _claim(client, dst_agent)
+    assert job["type"] == "db.create"
+    finish(client, dst_agent, job["id"])
+
+    # Released at the very commit the new server now has.
+    job = _claim(client, dst_agent)
+    assert job["type"] == "app.deploy" and job["payload"]["runtime"] == "systemd"
+    assert job["payload"]["source"]["type"] == "git"
+    assert job["payload"]["source"]["ref"] == "c" * 40
+    complete(client, dst_agent, job["id"], ok=False, error="Couldn't fetch")
+    move = _move(client, admin_headers, src)
+    assert move["status"] == "failed" and "Couldn't fetch" in move["error"]
+    # Why the repository couldn't be reached, when VPSPilot can tell.
+    assert "isn't linked to VPSPilot's GitHub App" in move["error"]

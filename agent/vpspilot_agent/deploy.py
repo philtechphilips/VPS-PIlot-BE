@@ -39,6 +39,7 @@ KEEP_IMAGES = 5
 
 APP_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$")
 HEX_RE = re.compile(r"^[0-9a-f]{32}$")
+COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 GIT_URL_RE = re.compile(r"^https://[A-Za-z0-9.-]+(:[0-9]+)?/[A-Za-z0-9._~/-]+$")
 REF_RE = re.compile(r"^[A-Za-z0-9._/][A-Za-z0-9._/-]{0,199}$")
 IMAGE_RE = re.compile(r"^[a-z0-9][a-z0-9._/:@-]{0,299}$")
@@ -571,16 +572,26 @@ def _fetch(spec: dict[str, Any], workdir: str, emit: Emit) -> tuple[str, str]:
     ]
     _run([*git, "remote", "remove", "origin"], env=env)
     _run([*git, "remote", "add", "origin", source["url"]], env=env)
-    emit("step", f"Fetching {source['ref']} from {source['url']}")
-    code, tail = _stream(
-        [*git, "fetch", "--depth", "1", "--no-tags", "origin", source["ref"]],
-        emit,
-        GIT_TIMEOUT,
-        env=env,
-    )
-    if code != 0:
-        raise Failed(f"Couldn't fetch {source['ref']}: {(tail or ['git failed'])[-1]}")
-    for cmd in (["checkout", "-q", "--force", "FETCH_HEAD"], ["clean", "-q", "-ffdx"]):
+    checkout = "FETCH_HEAD"
+    if COMMIT_RE.fullmatch(source["ref"]) and (
+        _run([*git, "cat-file", "-e", f"{source['ref']}^{{commit}}"], env=env)[0] == 0
+    ):
+        # An exact commit that's already here (a server move brought it along):
+        # the same code, without asking the repository again.
+        emit("step", f"{source['ref'][:12]} is already on this server")
+        checkout = source["ref"]
+    else:
+        emit("step", f"Fetching {source['ref']} from {source['url']}")
+        code, tail = _stream(
+            [*git, "fetch", "--depth", "1", "--no-tags", "origin", source["ref"]],
+            emit,
+            GIT_TIMEOUT,
+            env=env,
+        )
+        if code != 0:
+            last = (tail or ["git failed"])[-1]
+            raise Failed(f"Couldn't fetch {source['ref']}: {last}")
+    for cmd in (["checkout", "-q", "--force", checkout], ["clean", "-q", "-ffdx"]):
         code, out = _run([*git, *cmd], env=env)
         if code != 0:
             raise Failed(out or "git checkout failed")

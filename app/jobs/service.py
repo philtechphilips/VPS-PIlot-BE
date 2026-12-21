@@ -52,9 +52,9 @@ NEEDS_AGENT = {
     "security.auto_updates": (1, 1, 5),
     "logs.search": (1, 1, 5),
     "apps.audit": (1, 1, 7),
-    "move.pack": (1, 1, 13),
-    "move.unpack": (1, 1, 13),
-    "move.apps": (1, 1, 13),
+    "move.pack": (1, 1, 14),
+    "move.unpack": (1, 1, 14),
+    "move.apps": (1, 1, 14),
 }
 
 

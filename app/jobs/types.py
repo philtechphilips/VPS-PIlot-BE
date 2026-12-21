@@ -60,6 +60,7 @@ AppName = Annotated[
     str, StringConstraints(pattern=r"^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$")
 ]
 HexId = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")]
+CommitSha = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{40}$")]
 GitUrl = Annotated[
     str,
     StringConstraints(
@@ -345,27 +346,28 @@ class DbImportPayload(DbJob):
 
 
 class _MoveData(Strict):
-    # git: the old server's git login, so builds can fetch what it could.
     # image: a Docker app's image as VPSPilot built it on the old server.
-    kind: Literal["database", "files", "git", "image"]
+    # source: an app's code at the live commit.
+    kind: Literal["database", "files", "image", "source"]
     name: AppName | None = None  # database
-    app: AppName | None = None  # files, image
+    app: AppName | None = None  # files, image, source
     runtime: Runtime = "docker"
     image: ImageRef | None = None  # image
+    commit: CommitSha | None = None  # source
 
     @model_validator(mode="after")
     def _one_thing(self):
         needs = {
             "database": ("name",),
             "files": ("app",),
-            "git": (),
             "image": ("app", "image"),
+            "source": ("app", "commit"),
         }[self.kind]
-        for field in ("name", "app", "image"):
+        for field in ("name", "app", "image", "commit"):
             if (getattr(self, field) is not None) != (field in needs):
                 raise ValueError(
                     "A database needs its name, files their app, an image its "
-                    "app and image, the git login neither"
+                    "app and image, code its app and commit"
                 )
         return self
 

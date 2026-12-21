@@ -12,10 +12,8 @@ server unpacks what its agent downloaded (move.unpack).
 - An app's files are what its backups hold (see filebackups.sources).
 - A Docker app's image, as VPSPilot built it there: the new server runs
   exactly what ran on the old one, without fetching or building anything.
-- The git login (credential settings, insteadOf rewrites and saved
-  credentials of root, whose git the deploys use): builds on the new
-  server can fetch whatever the old one could. Only what's missing there
-  is added.
+- An app's code at the live commit, from the copy its deploys fetched
+  there: what's built on the new server needs no access to the repository.
 
 move.apps stops or starts apps, so nothing writes while their data is
 copied.
@@ -46,38 +44,15 @@ DATA = "data"
 USERS = "users.acl"
 # Where unpack leaves them for db.create, which adds them to the new config.
 MOVED_USERS = "moved-users"
-# The git login: root's, as deploys run git with HOME=/root.
-GIT_HOME = "/root"
-GIT_SETTINGS = "git/settings.json"
-# Saved logins, merged line by line into what the new server has.
-GIT_FILES = {
-    "git/credentials": ".git-credentials",
-    "git/xdg-credentials": ".config/git/credentials",
-}
-# Copied only where the new server has none: gh's login (for the
-# `gh auth git-credential` helper) and curl's.
-GIT_WHOLE_FILES = {
-    "git/gh-hosts.yml": ".config/gh/hosts.yml",
-    "git/netrc": ".netrc",
-}
-# Only settings that tell git how to log in. Credential helpers run as root,
-# so only git's own (store, cache, ...) and gh's are copied, never commands.
-GIT_KEY_RE = re.compile(
-    r"(?:credential(?:\.\S{1,300})?\.(?:helper|username|usehttppath)"
-    r"|url\.\S{1,300}\.(?:insteadof|pushinsteadof)"
-    r"|http(?:\.\S{1,300})?\.extraheader)",
-    re.IGNORECASE,
-)
-GIT_HELPER_RE = re.compile(
-    r"|[a-z][a-z0-9-]{0,40}|cache --timeout=\d{1,9}"
-    r"|!(?:(?:/usr/local/bin|/usr/bin|/bin|/snap/bin)/)?gh auth git-credential"
-)
-GIT_LINE_RE = re.compile(r"https?://\S{1,2000}")
-MAX_GIT_FILE = 1 << 20
 # What `docker save` writes that names the image (and so what `docker load`
 # would tag): checked before anything is loaded.
 IMAGE_NAMES = ("manifest.json", "index.json", "repositories")
 MAX_IMAGE_NAMES = 1 << 20
+# Marks the live commit while it's bundled on the old server, and keeps it
+# from being cleaned away on the new one.
+MOVE_REF = "refs/vpspilot/move"
+MOVED_REF = "refs/vpspilot/moved"
+GIT_TIMEOUT = 1800
 
 
 def _app(item: Any) -> tuple[str, str]:
@@ -121,127 +96,6 @@ def _save_users(name: str, data: bytes) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "w") as handle:
         handle.write("".join(f"{line}\n" for line in lines))
-
-
-def _git(*args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["git", "config", "--global", *args],
-        env={
-            "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-            "HOME": GIT_HOME,
-            "GIT_CONFIG_NOSYSTEM": "1",
-        },
-        capture_output=True,
-        timeout=15,
-        check=False,
-    )
-
-
-def _git_setting(key: Any, value: Any) -> bool:
-    if not isinstance(key, str) or not isinstance(value, str):
-        return False
-    if not GIT_KEY_RE.fullmatch(key) or len(value) > 4000:
-        return False
-    if any(c in value for c in "\n\r\0"):
-        return False
-    return not key.lower().endswith(".helper") or bool(GIT_HELPER_RE.fullmatch(value))
-
-
-def _git_file(rel: str) -> bytes | None:
-    path = os.path.join(GIT_HOME, rel)
-    if not os.path.isfile(path) or os.path.islink(path):
-        return None
-    if os.path.getsize(path) > MAX_GIT_FILE:
-        return None
-    with open(path, "rb") as handle:
-        return handle.read()
-
-
-def _git_login(emit: Emit) -> list[tuple[str, bytes]]:
-    """What lets root's git log in here. Values are never shown."""
-    try:
-        done = _git("-z", "--get-regexp", r"^(credential|url|http)\.")
-    except (OSError, subprocess.TimeoutExpired):
-        done = None
-    settings, skipped = [], 0
-    if done is not None and done.returncode == 0:
-        for entry in done.stdout.decode(errors="replace").split("\0"):
-            if not entry:
-                continue
-            key, _, value = entry.partition("\n")
-            if _git_setting(key, value):
-                settings.append([key, value])
-            elif GIT_KEY_RE.fullmatch(key):
-                skipped += 1
-    if skipped:
-        emit("warn", f"{skipped} git login settings aren't copied (custom helpers)")
-    out = [(GIT_SETTINGS, json.dumps(settings).encode())]
-    for arc, rel in {**GIT_FILES, **GIT_WHOLE_FILES}.items():
-        data = _git_file(rel)
-        if data is not None:
-            out.append((arc, data))
-    emit("info", f"Git login: {len(settings)} settings, {len(out) - 1} saved logins")
-    return out
-
-
-def _write_private(rel: str, data: str, append: bool) -> None:
-    path = os.path.join(GIT_HOME, rel)
-    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW
-    flags |= os.O_APPEND if append else os.O_EXCL
-    with os.fdopen(os.open(path, flags, 0o600), "a") as handle:
-        handle.write(data)
-    os.chmod(path, 0o600)
-
-
-def _merge_git_login(tar: tarfile.TarFile, emit: Emit) -> dict[str, int]:
-    """Adds the old server's git login where this one lacks it; nothing
-    here is replaced."""
-    added = {"settings": 0, "logins": 0}
-    for member in tar:
-        if not member.isreg() or member.size > MAX_GIT_FILE:
-            continue
-        source = tar.extractfile(member)
-        data = source.read() if source else b""
-        if member.name == GIT_SETTINGS:
-            settings = json.loads(data or b"[]")
-            for item in settings if isinstance(settings, list) else []:
-                if not isinstance(item, list) or len(item) != 2:
-                    continue
-                key, value = item
-                if not _git_setting(key, value):
-                    continue
-                have = _git("--get-all", key).stdout.decode(errors="replace")
-                if value not in have.splitlines():
-                    if _git("--add", key, value).returncode != 0:
-                        raise OSError(
-                            f"couldn't add the git setting {key.split('.')[0]}"
-                        )
-                    added["settings"] += 1
-        elif member.name in GIT_FILES:
-            rel = GIT_FILES[member.name]
-            if os.path.islink(os.path.join(GIT_HOME, rel)):
-                continue
-            have = set((_git_file(rel) or b"").decode(errors="replace").splitlines())
-            new = [
-                line
-                for line in data.decode(errors="replace").splitlines()
-                if GIT_LINE_RE.fullmatch(line) and line not in have
-            ]
-            if new:
-                _write_private(rel, "".join(f"{line}\n" for line in new), True)
-                added["logins"] += len(new)
-        elif member.name in GIT_WHOLE_FILES:
-            rel = GIT_WHOLE_FILES[member.name]
-            if not os.path.lexists(os.path.join(GIT_HOME, rel)):
-                _write_private(rel, data.decode(errors="replace"), False)
-                added["logins"] += 1
-    emit(
-        "info",
-        f"Git login: {added['settings']} settings and {added['logins']} saved "
-        "logins added",
-    )
-    return added
 
 
 def _image(args: dict[str, Any]) -> str:
@@ -355,6 +209,118 @@ def _unpack_image(args: dict[str, Any], fd: int, emit: Emit) -> dict[str, Any]:
     return {"exit_code": 0, "output": "", "result": {"image_ref": image}}
 
 
+def _code(args: dict[str, Any]) -> tuple[str, str, str]:
+    """The app, its code's repository here and the commit."""
+    app, _ = _app(args)
+    commit = d._match(d.COMMIT_RE, args.get("commit"), "commit")
+    return app, os.path.join(d.APPS_DIR, app, "src"), commit
+
+
+def _git_in(src: str, *args: str, **extra: Any) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", "-C", src, "-c", "core.hooksPath=/dev/null", *args],
+        env=d._git_env(),
+        stdout=extra.pop("stdout", subprocess.PIPE),
+        stderr=subprocess.PIPE,
+        timeout=GIT_TIMEOUT,
+        check=False,
+        **extra,
+    )
+
+
+def _git_error(done: subprocess.CompletedProcess) -> str:
+    lines = done.stderr.decode(errors="replace").strip().splitlines()
+    return (lines or ["git failed"])[-1][:300]
+
+
+def _pack_source(args: dict[str, Any], emit: Emit) -> dict[str, Any]:
+    app, src, commit = _code(args)
+    path = transfers.pack_path(transfers._job_id(args))
+    os.makedirs(transfers.OUT_DIR, mode=0o711, exist_ok=True)
+    os.chmod(transfers.OUT_DIR, 0o711)
+    try:
+        if not os.path.isdir(os.path.join(src, ".git")) or (
+            _git_in(src, "cat-file", "-e", f"{commit}^{{commit}}").returncode != 0
+        ):
+            raise OSError(f"{commit[:12]} isn't in {app}'s code on this server")
+        emit("step", f"Bundling {app}'s code at {commit[:12]}")
+        marked = _git_in(src, "update-ref", MOVE_REF, commit)
+        if marked.returncode != 0:
+            raise OSError(_git_error(marked))
+        try:
+            fd = os.open(
+                path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
+            )
+            with os.fdopen(fd, "wb") as out:
+                done = _git_in(src, "bundle", "create", "-", MOVE_REF, stdout=out)
+            if done.returncode != 0:
+                raise OSError(_git_error(done))
+        finally:
+            _git_in(src, "update-ref", "-d", MOVE_REF)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        if os.path.lexists(path):
+            os.unlink(path)
+        emit("error", str(error))
+        return {"exit_code": 1, "output": "", "error": f"Packing failed: {error}"}
+    _hand_to_agent(path)
+    total = os.path.getsize(path)
+    emit("info", f"{app}'s code packed into {total} bytes")
+    return {"exit_code": 0, "output": "", "result": {"path": path, "size": total}}
+
+
+def _unpack_source(args: dict[str, Any], fd: int, emit: Emit) -> dict[str, Any]:
+    try:
+        app, src, commit = _code(args)
+        workdir = os.path.dirname(src)
+        os.makedirs(workdir, mode=0o700, exist_ok=True)
+        os.chmod(d.APPS_DIR, 0o700)
+        if not os.path.isdir(os.path.join(src, ".git")):
+            shutil.rmtree(src, ignore_errors=True)
+            os.makedirs(src, mode=0o700)
+            made = _git_in(src, "init", "-q")
+            if made.returncode != 0:
+                raise OSError(_git_error(made))
+        # The download, as this process opened it (never a path it could swap).
+        bundle = (
+            f"/proc/self/fd/{fd}" if os.path.isdir("/proc/self/fd") else f"/dev/fd/{fd}"
+        )
+        os.lseek(fd, 0, os.SEEK_SET)
+        heads = _git_in(src, "bundle", "list-heads", bundle, pass_fds=(fd,))
+        if heads.returncode != 0 or heads.stdout.decode().split() != [
+            commit,
+            MOVE_REF,
+        ]:
+            raise OSError(f"the archive isn't {app}'s code at {commit[:12]}")
+        emit("step", f"Unpacking {app}'s code at {commit[:12]}")
+        os.lseek(fd, 0, os.SEEK_SET)
+        done = _git_in(src, "bundle", "unbundle", bundle, pass_fds=(fd,))
+        if done.returncode != 0:
+            raise OSError(_git_error(done))
+        # History starts at this commit, as after a shallow fetch.
+        shallow = os.path.join(src, ".git", "shallow")
+        if os.path.islink(shallow):
+            raise OSError(f"{shallow} is a link")
+        have = []
+        if os.path.exists(shallow):
+            with open(shallow) as handle:
+                have = handle.read().split()
+        if commit not in have:
+            with open(shallow, "a") as handle:
+                handle.write(f"{commit}\n")
+        kept = _git_in(src, "update-ref", MOVED_REF, commit)
+        if kept.returncode != 0 or (
+            _git_in(src, "cat-file", "-e", f"{commit}^{{commit}}").returncode != 0
+        ):
+            raise OSError(f"{commit[:12]} didn't arrive")
+    except (OSError, subprocess.TimeoutExpired) as error:
+        emit("error", str(error))
+        return {"exit_code": 1, "output": "", "error": f"Unpacking failed: {error}"}
+    finally:
+        os.close(fd)
+    emit("info", f"{app}'s code at {commit[:12]} is here")
+    return {"exit_code": 0, "output": "", "result": {"commit": commit}}
+
+
 def _hand_to_agent(path: str) -> None:
     """Readable by the agent (which uploads it), like database exports."""
     ids = transfers._agent_ids()
@@ -367,6 +333,8 @@ def pack(args: dict[str, Any], emit: Emit) -> dict[str, Any]:
     kind = args.get("kind")
     if kind == "image":
         return _pack_image(args, emit)
+    if kind == "source":
+        return _pack_source(args, emit)
     job_id = transfers._job_id(args)
     if kind == "database":
         name, container = _database(args)
@@ -385,9 +353,6 @@ def pack(args: dict[str, Any], emit: Emit) -> dict[str, Any]:
         roots = filebackups.sources(app, runtime)
         container = None
         extras = []
-    elif kind == "git":
-        roots, container = [], None
-        extras = _git_login(emit)
     else:
         raise Rejected("invalid kind")
     os.makedirs(transfers.OUT_DIR, mode=0o711, exist_ok=True)
@@ -406,8 +371,7 @@ def pack(args: dict[str, Any], emit: Emit) -> dict[str, Any]:
             if code != 0:
                 raise OSError(f"couldn't stop {container}: {dbs._clean_error(err)}")
             stopped = True
-        what = [arc for arc, _ in roots] or (["the git login"] if kind == "git" else [])
-        emit("step", "Packing " + (", ".join(what) or "nothing"))
+        emit("step", "Packing " + (", ".join(arc for arc, _ in roots) or "nothing"))
         # A fresh file in a root-owned folder: nothing to follow or replace.
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "wb") as out, tarfile.open(fileobj=out, mode="w|gz") as tar:
@@ -486,6 +450,8 @@ def unpack(args: dict[str, Any], emit: Emit) -> dict[str, Any]:
     fd = transfers._open_upload(args.get("path"))
     if kind == "image":
         return _unpack_image(args, fd, emit)
+    if kind == "source":
+        return _unpack_source(args, fd, emit)
     state = {"stopped": False}
     app = runtime = None
     try:
@@ -513,9 +479,6 @@ def unpack(args: dict[str, Any], emit: Emit) -> dict[str, Any]:
                 except (OSError, tarfile.TarError):
                     dbs._run(["docker", "volume", "rm", "-f", volume], 60)
                     raise
-            elif kind == "git":
-                added = _merge_git_login(tar, emit)
-                return {"exit_code": 0, "output": "", "result": added}
             elif kind == "files":
                 app, runtime = _app(args)
                 targets = filebackups.restore_targets(app, runtime)
