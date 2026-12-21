@@ -707,6 +707,11 @@ def _build(
         build = db.get(Job, entry["build"])
         if build is not None and build.status in ("failed", "canceled", "expired"):
             error = build.error or build.status
+            state["failure"] = {
+                "app": app.name,
+                "deployment_id": None,
+                "output": _last_output(db, build.id),
+            }
             raise _Fail(
                 f"{what} failed: {error}"
                 + _copy_failures(entry)
@@ -902,7 +907,21 @@ def _databases(
     _each(state["databases"], one)
 
 
-def _release(db: Session, move: ServerMove, state: dict, target: Server) -> None:
+def _last_output(db: Session, job_id: str | None, limit: int = 15) -> list[str]:
+    """What the app (or its build) printed last, to show why it failed: the
+    container's own output when the agent included it."""
+    job = db.get(Job, job_id) if job_id else None
+    lines = ((jobs.job_output(job) if job else None) or "").splitlines()
+    marker = "==> Container logs:"
+    if marker in lines:
+        lines = lines[len(lines) - lines[::-1].index(marker) :]
+    lines = [line for line in lines if line.strip() and not line.startswith("==> ")]
+    return [line[:300] for line in lines[-limit:]]
+
+
+def _release(
+    db: Session, move: ServerMove, state: dict, source: Server, target: Server
+) -> None:
     def one(entry: dict[str, Any]) -> None:
         app = db.get(Application, entry["id"])
         if app is None or entry["stage"] == "done":
@@ -915,15 +934,18 @@ def _release(db: Session, move: ServerMove, state: dict, target: Server) -> None
         if not entry["deployed"]:
             entry["stage"] = "done"
             return
+        if entry["runtime"] == "docker":
+            # Its data volume is filled first: the app starts on its own data.
+            _copy_files(db, move, entry, app, source, target)
         if not entry.get("deployment"):
             if entry["image"]:
                 # Built ahead: released as is, like a rollback (no release
                 # command: the data it would migrate came along as it was).
-                source = {"type": "image", "image": entry["image"], "pull": False}
+                code = {"type": "image", "image": entry["image"], "pull": False}
                 requested = entry["image"]
             else:
-                source = _source_for(app, entry, db)
-                requested = source.get("ref") or source.get("image")
+                code = _source_for(app, entry, db)
+                requested = code.get("ref") or code.get("image")
             deployment = Deployment(
                 id=new_id(),
                 application_id=app.id,
@@ -943,7 +965,7 @@ def _release(db: Session, move: ServerMove, state: dict, target: Server) -> None
                 move,
                 target,
                 "app.deploy",
-                apps._payload(app, deployment, source),
+                apps._payload(app, deployment, code),
                 f"release:{app.id}",
             )
             existing = db.scalar(select(Deployment).where(Deployment.job_id == job.id))
@@ -962,47 +984,70 @@ def _release(db: Session, move: ServerMove, state: dict, target: Server) -> None
         if deployment is None or deployment.status in ("queued", "running"):
             raise _Wait()
         if deployment.status != "succeeded":
-            reason = deployment.error or deployment.status
+            reason = (deployment.error or deployment.status).replace(
+                "(see above: ", "("
+            )
             reason += _copy_failures(entry) + _repo_access(db, app, reason)
+            state["failure"] = {
+                "app": app.name,
+                "deployment_id": deployment.id,
+                "output": _last_output(db, deployment.job_id),
+            }
             raise _Fail(f"Releasing {app.name} on {target.name} failed: {reason}")
         entry["stage"] = "done"
 
     _each(state["apps"], one)
 
 
+def _copy_files(
+    db: Session,
+    move: ServerMove,
+    entry: dict[str, Any],
+    app: Application,
+    source: Server,
+    target: Server,
+) -> None:
+    """Copies the app's files (raises _Wait until they're there)."""
+    if not entry["files"] or entry.get("files_done"):
+        return
+    what = {"kind": "files", "app": app.name, "runtime": app.runtime}
+    if not entry.get("pack"):
+        job = _queue(db, move, source, "move.pack", what, f"pack-files:{app.id}")
+        entry["pack"] = job.id
+        raise _Wait()
+    _done(db, entry["pack"], f"Copying {app.name}'s files on {source.name}")
+    if not entry.get("unpack"):
+        if not artifacts.exists(f"{entry['pack']}.out"):
+            raise _Fail(f"{app.name}'s files never arrived")
+        job = _queue(
+            db,
+            move,
+            target,
+            "move.unpack",
+            {
+                **what,
+                "from_job": entry["pack"],
+                "size": artifacts.size(f"{entry['pack']}.out"),
+            },
+            f"unpack-files:{app.id}",
+        )
+        entry["unpack"] = job.id
+        raise _Wait()
+    _done(db, entry["unpack"], f"Copying {app.name}'s files to {target.name}")
+    artifacts.delete(f"{entry['pack']}.out")
+    entry["files_done"] = True
+
+
 def _files(
     db: Session, move: ServerMove, state: dict, source: Server, target: Server
 ) -> None:
+    """The other apps' files, once they run there (a systemd app's folder
+    and a compose app's volumes only exist then)."""
+
     def one(entry: dict[str, Any]) -> None:
         app = db.get(Application, entry["id"])
-        if app is None or not entry["files"] or entry.get("files_done"):
-            return
-        what = {"kind": "files", "app": app.name, "runtime": app.runtime}
-        if not entry.get("pack"):
-            job = _queue(db, move, source, "move.pack", what, f"pack-files:{app.id}")
-            entry["pack"] = job.id
-            raise _Wait()
-        _done(db, entry["pack"], f"Copying {app.name}'s files on {source.name}")
-        if not entry.get("unpack"):
-            if not artifacts.exists(f"{entry['pack']}.out"):
-                raise _Fail(f"{app.name}'s files never arrived")
-            job = _queue(
-                db,
-                move,
-                target,
-                "move.unpack",
-                {
-                    **what,
-                    "from_job": entry["pack"],
-                    "size": artifacts.size(f"{entry['pack']}.out"),
-                },
-                f"unpack-files:{app.id}",
-            )
-            entry["unpack"] = job.id
-            raise _Wait()
-        _done(db, entry["unpack"], f"Copying {app.name}'s files to {target.name}")
-        artifacts.delete(f"{entry['pack']}.out")
-        entry["files_done"] = True
+        if app is not None:
+            _copy_files(db, move, entry, app, source, target)
 
     _each(state["apps"], one)
 
@@ -1082,7 +1127,7 @@ def advance(db: Session, move: ServerMove) -> None:
                 _databases(db, move, state, source, target)
                 move.step = "apps"
             elif move.step == "apps":
-                _release(db, move, state, target)
+                _release(db, move, state, source, target)
                 move.step = "files"
             elif move.step == "files":
                 _files(db, move, state, source, target)

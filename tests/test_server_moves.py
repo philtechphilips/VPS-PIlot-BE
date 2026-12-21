@@ -220,7 +220,16 @@ def test_a_whole_server_moves(client, admin_headers, db: Session):
     db.refresh(row)
     assert row.status == "running" and row.server_id == src  # until the hand-over
 
-    # The app is released from the image built ahead.
+    # Its files are put in place first, so it starts on its own data...
+    job = _claim(client, src_agent)
+    assert job["type"] == "move.pack" and job["payload"]["app"] == "shop"
+    client.put(f"/agent/v1/jobs/{job['id']}/artifact", content=b"f", headers=src_agent)
+    complete(client, src_agent, job["id"])
+    job = _claim(client, dst_agent)
+    assert job["type"] == "move.unpack" and job["payload"]["kind"] == "files"
+    complete(client, dst_agent, job["id"])
+
+    # ...and it's released from the image copied over.
     job = _claim(client, dst_agent)
     assert job["type"] == "app.deploy" and job["payload"]["build_only"] is False
     assert job["payload"]["source"] == {
@@ -232,15 +241,6 @@ def test_a_whole_server_moves(client, admin_headers, db: Session):
     assert shop.server_id == dst
     live = db.get(Deployment, shop.current_deployment_id)
     assert live.server_id == dst and live.trigger == "move"
-
-    # Its files follow.
-    job = _claim(client, src_agent)
-    assert job["type"] == "move.pack" and job["payload"]["app"] == "shop"
-    client.put(f"/agent/v1/jobs/{job['id']}/artifact", content=b"f", headers=src_agent)
-    complete(client, src_agent, job["id"])
-    job = _claim(client, dst_agent)
-    assert job["type"] == "move.unpack" and job["payload"]["kind"] == "files"
-    complete(client, dst_agent, job["id"])
 
     # Everything belongs to the new server; the old one forwards visitors.
     move = _move(client, admin_headers, src)
@@ -475,8 +475,22 @@ def test_apps_built_there_get_their_code_from_the_old_server(
     assert job["type"] == "app.deploy" and job["payload"]["runtime"] == "systemd"
     assert job["payload"]["source"]["type"] == "git"
     assert job["payload"]["source"]["ref"] == "c" * 40
-    complete(client, dst_agent, job["id"], ok=False, error="Couldn't fetch")
+    client.post(
+        f"/agent/v1/jobs/{job['id']}/complete",
+        json={
+            "status": "failed",
+            "output": "==> Fetching\nnoise\n==> Container logs:\n"
+            "Error: connect ECONNREFUSED 95.217.10.10:5432\n==> Stopped",
+            "error": "Couldn't fetch c (see above: ...)",
+        },
+        headers=dst_agent,
+    )
     move = _move(client, admin_headers, src)
     assert move["status"] == "failed" and "Couldn't fetch" in move["error"]
+    assert "see above" not in move["error"]
     # Why the repository couldn't be reached, when VPSPilot can tell.
     assert "isn't linked to VPSPilot's GitHub App" in move["error"]
+    # What the app printed, and where its full log is.
+    failure = move["failure"]
+    assert failure["app"] == "shop" and failure["deployment_id"]
+    assert failure["output"] == ["Error: connect ECONNREFUSED 95.217.10.10:5432"]

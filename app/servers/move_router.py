@@ -34,6 +34,8 @@ class MoveOut(BaseModel):
     certificates_missing: list[str]
     last_forwarded: str | None
     error: str | None
+    # The app that failed: its last output, and its deployment's full log.
+    failure: dict[str, Any] | None
     created_at: datetime
     switched_at: datetime | None
     finished_at: datetime | None
@@ -113,6 +115,7 @@ def _out(db, move: ServerMove) -> MoveOut:
         certificates_missing=state.get("certs_missing") or [],
         last_forwarded=state.get("last_forwarded"),
         error=move.error,
+        failure=state.get("failure") if move.status == "failed" else None,
         created_at=move.created_at,
         switched_at=move.switched_at,
         finished_at=move.finished_at,
