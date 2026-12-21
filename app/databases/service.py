@@ -1103,6 +1103,10 @@ def metrics(
 def on_job_finished(db: Session, job: Job) -> None:
     if not job.type.startswith("db."):
         return
+    if (job.idempotency_key or "").startswith("move:"):
+        # A server move's copy on the other server (see servers.moving): the
+        # record keeps describing the live one.
+        return
     instance = db.get(DatabaseInstance, job.payload.get("instance_id"))
     if instance is None:
         return

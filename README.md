@@ -8,7 +8,8 @@ per-seat bills.
 
 VPSPilot is open source under the [Apache License 2.0](LICENSE).
 
-- **Servers**: live metrics, OS updates, disk and security checks, logs.
+- **Servers**: live metrics, OS updates, disk and security checks, logs, and
+  moving everything a server runs (apps, databases, files, domains) to another.
 - **Deployments**: Docker, Compose or systemd apps from GitHub or any Git URL,
   with builds detected for Node.js, Bun, Python, Laravel, Go, Rust and static sites,
   preview deployments, rollbacks, workers, cron jobs and moves between servers.

@@ -160,6 +160,10 @@ def run(db: Session, job: AppCronJob, actor: str, label: str, request=None) -> J
         )
     if _running(db, job):
         raise CronJobError(409, "The previous run is still going")
+    from app.servers import moving
+
+    if moving.switching(db, app.server_id):
+        raise CronJobError(409, "The app is being moved to another server")
     payload = {
         **exec_payload(app, job.command, job.timeout_minutes * 60),
         "cron_id": job.id,

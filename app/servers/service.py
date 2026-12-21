@@ -1,5 +1,6 @@
 """Server inventory, agent enrollment, heartbeats and metrics."""
 
+import ipaddress
 import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -209,9 +210,18 @@ def apply_facts(server: Server, facts: dict[str, Any]) -> None:
         server.capabilities = dict(facts["capabilities"])
 
 
-def heartbeat(db: Session, server: Server, facts: dict[str, Any]) -> None:
+def heartbeat(
+    db: Session, server: Server, facts: dict[str, Any], seen_ip: str | None = None
+) -> None:
     server.last_heartbeat_at = _now()
     apply_facts(server, facts)
+    if seen_ip:
+        try:
+            address = ipaddress.ip_address(seen_ip)
+        except ValueError:
+            address = None
+        if address is not None and address.is_global:
+            server.public_ip = str(address)
     db.commit()
 
 

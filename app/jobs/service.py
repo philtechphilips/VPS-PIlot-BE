@@ -33,6 +33,9 @@ RUN_TIMEOUTS = {
     "app.exec": timedelta(hours=6, minutes=5),
     "disk.cleanup": timedelta(minutes=30),
     "apps.audit": timedelta(minutes=20),
+    "move.pack": timedelta(hours=3),
+    "move.unpack": timedelta(hours=3),
+    "move.apps": timedelta(minutes=10),
 }
 LONGEST_TIMEOUT = max([RUN_TIMEOUT, *RUN_TIMEOUTS.values()])
 # Job types older agents don't know: refuse them with a clear message.
@@ -49,6 +52,9 @@ NEEDS_AGENT = {
     "security.auto_updates": (1, 1, 5),
     "logs.search": (1, 1, 5),
     "apps.audit": (1, 1, 7),
+    "move.pack": (1, 1, 11),
+    "move.unpack": (1, 1, 11),
+    "move.apps": (1, 1, 11),
 }
 
 

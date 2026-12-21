@@ -65,6 +65,9 @@ class Settings(BaseSettings):
     # Database exports and imports pass through here, encrypted, for a day.
     artifacts_dir: str = "data/artifacts"
     max_transfer_mb: int = 1024
+    # Moving a whole server: each database's data and each app's files pass
+    # through here (encrypted, deleted once unpacked).
+    max_move_transfer_mb: int = 20480
 
     # Used to build links in emails, e.g. the password reset link
     frontend_url: str = "http://localhost:3000"

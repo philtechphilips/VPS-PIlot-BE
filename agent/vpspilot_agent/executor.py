@@ -37,6 +37,9 @@ SUPPORTED = {
     "db.redis",
     "db.export",
     "db.import",
+    "move.pack",
+    "move.unpack",
+    "move.apps",
     "logs.read",
     "proxy.apply",
     "proxy.status",
@@ -75,6 +78,8 @@ STREAMING = {
     "security.auto_updates",
     "db.export",
     "db.import",
+    "move.pack",
+    "move.unpack",
 }
 # Read-only, frequent: no "Running ..." progress event.
 QUIET = {
@@ -271,9 +276,9 @@ def _run_streaming(
                 False, None, "", f"Couldn't load credentials: {error.message}"
             )
     transfer = None
-    if job["type"] in ("db.export", "db.import", "app.exec"):
+    if job["type"] in ("db.export", "db.import", "app.exec", "move.pack"):
         args["job_id"] = job["id"]
-    if job["type"] == "db.import":
+    if job["type"] in ("db.import", "move.unpack"):
         # The uploaded file comes down to the agent's own directory first.
         transfer = os.path.join(transfers.IN_DIR, f"{job['id']}.in")
         try:
@@ -303,7 +308,7 @@ def _run_streaming(
     ok = bool(result.get("ok"))
     error = None if ok else (result.get("error") or "The operation failed")
     data = dict(result.get("result") or {})
-    if job["type"] == "db.export":
+    if job["type"] in ("db.export", "move.pack"):
         path = data.pop("path", None)
         if ok and path:
             sink("step", "Uploading to the control plane")
@@ -313,7 +318,7 @@ def _run_streaming(
                 if isinstance(upload_error, NotEnrolled):
                     raise
                 ok = False
-                error = "Couldn't upload the export: " + (
+                error = "Couldn't upload the file: " + (
                     getattr(upload_error, "message", None) or str(upload_error)
                 )
             finally:

@@ -23,6 +23,7 @@ from app.notifications.router import router as notifications_router
 from app.platform.router import router as platform_router
 from app.security.router import router as security_router
 from app.servers.agent_router import router as agent_router
+from app.servers.move_router import router as server_move_router
 from app.servers.router import router as servers_router
 from app.users.router import router as users_router
 
@@ -78,6 +79,7 @@ app.include_router(audit_router)
 app.include_router(apps_router)
 app.include_router(cron_router)
 app.include_router(move_router)
+app.include_router(server_move_router)
 app.include_router(github_router)
 app.include_router(notifications_router)
 app.include_router(monitoring_router)

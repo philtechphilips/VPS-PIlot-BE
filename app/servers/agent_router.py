@@ -31,7 +31,7 @@ from app.jobs.schemas import (
 )
 from app.platform import service as platform
 from app.security import service as security
-from app.servers import service
+from app.servers import moving, service
 from app.servers.models import Server
 from app.servers.schemas import (
     AgentConfig,
@@ -118,8 +118,10 @@ def enroll(body: EnrollRequest, request: Request, db: DbSession):
 
 
 @router.post("/v1/heartbeat", response_model=AgentConfig)
-def heartbeat(body: HeartbeatRequest, agent: Agent, db: DbSession):
-    service.heartbeat(db, agent, body.facts.model_dump(exclude_none=True))
+def heartbeat(body: HeartbeatRequest, agent: Agent, db: DbSession, request: Request):
+    service.heartbeat(
+        db, agent, body.facts.model_dump(exclude_none=True), audit.client_ip(request)
+    )
     apps_here = list(
         db.scalars(select(Application).where(Application.server_id == agent.id))
     )
@@ -181,7 +183,11 @@ def job_secrets(job_id: str, agent: Agent, db: DbSession):
     if job.type != "app.deploy":
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No secrets for this job")
     app = db.scalar(select(Application).where(Application.name == job.payload["app"]))
-    if app is None or app.server_id != agent.id:
+    if app is None or (
+        app.server_id != agent.id
+        # Built ahead on the server it's moving to.
+        and not (job.payload.get("build_only") and moving.builds_on(db, app, agent.id))
+    ):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No secrets for this job")
     # secret_keys tells the agent which values to mask in build output.
     reply = {"env": apps.env_values(app), "secret_keys": apps.secret_keys(app)}
@@ -219,20 +225,24 @@ def report_requests(body: RequestsReport, agent: Agent, db: DbSession):
 
 @router.put("/v1/jobs/{job_id}/artifact", status_code=status.HTTP_202_ACCEPTED)
 async def upload_artifact(job_id: str, request: Request, agent: Agent, db: DbSession):
-    """A database export, streamed up by the agent running the job."""
+    """A database export (or a server move's copy), streamed up by the agent
+    running the job."""
     job = jobs.get(db, job_id)
     if (
         job is None
         or job.server_id != agent.id
         or job.status != "running"
-        or job.type != "db.export"
+        or job.type not in ("db.export", "move.pack")
     ):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No upload for this job")
+    limit_mb = (
+        settings.max_move_transfer_mb
+        if job.type == "move.pack"
+        else settings.max_transfer_mb
+    )
     try:
         size = await artifacts.write(
-            f"{job.id}.out",
-            request.stream(),
-            settings.max_transfer_mb * 1024 * 1024,
+            f"{job.id}.out", request.stream(), limit_mb * 1024 * 1024
         )
     except artifacts.TooLarge as error:
         raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, str(error)) from None
@@ -241,16 +251,21 @@ async def upload_artifact(job_id: str, request: Request, agent: Agent, db: DbSes
 
 @router.get("/v1/jobs/{job_id}/artifact")
 def download_artifact(job_id: str, agent: Agent, db: DbSession):
-    """The uploaded file a database import job loads."""
+    """The uploaded file a database import job loads (or what a server
+    move's move.pack packed on the old server)."""
     job = jobs.get(db, job_id)
     if (
         job is None
         or job.server_id != agent.id
         or job.status != "running"
-        or job.type != "db.import"
+        or job.type not in ("db.import", "move.unpack")
     ):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No file for this job")
-    name = f"{job.payload['upload_id']}.in"
+    name = (
+        f"{job.payload['from_job']}.out"
+        if job.type == "move.unpack"
+        else f"{job.payload['upload_id']}.in"
+    )
     if not artifacts.exists(name):
         raise HTTPException(status.HTTP_410_GONE, "The upload expired")
     return StreamingResponse(

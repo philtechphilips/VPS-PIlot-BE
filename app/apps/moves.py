@@ -132,6 +132,13 @@ def start(
         raise MoveError(409, "Deploy the app first; there's nothing to move yet")
     if active_for(db, app.id):
         raise MoveError(409, "This app is already being moved")
+    from app.servers import moving
+
+    for server_id in (app.server_id, target.id):
+        if moving.active_for(db, server_id):
+            raise MoveError(
+                409, "Its server is part of a whole-server move: wait until it's done"
+            )
     details = plan(db, app)
     include_files = include_files and details["files"]
     if include_files and not details["storage"]:

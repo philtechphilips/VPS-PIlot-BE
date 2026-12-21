@@ -189,6 +189,11 @@ def validate(args: dict[str, Any]) -> dict[str, Any]:
         clean_workers.append({"name": name, "command": command.strip()})
     if clean_workers and runtime != "docker":
         raise Rejected("workers need the docker runtime")
+    # Build (or pull) the image now and release it later: a server move
+    # builds every app on the new server before the switch.
+    build_only = args.get("build_only") is True
+    if build_only and runtime != "docker":
+        raise Rejected("only Docker apps can be built ahead")
     data_path = args.get("data_path")
     if data_path is not None and (
         not isinstance(data_path, str)
@@ -228,6 +233,7 @@ def validate(args: dict[str, Any]) -> dict[str, Any]:
         "workers": clean_workers,
         **commands,
         "git_token": git_token,
+        "build_only": build_only,
     }
 
 
@@ -754,7 +760,8 @@ def deploy(args: dict[str, Any], emit: Emit) -> dict[str, Any]:
     try:
         if shutil.which("docker") is None:
             raise Failed("Docker isn't installed on this server")
-        _check_port(spec["host_port"], {live, previous, candidate}, say)
+        if not spec["build_only"]:
+            _check_port(spec["host_port"], {live, previous, candidate}, say)
         if _run(["docker", "network", "inspect", NETWORK], timeout=15)[0] != 0:
             _run(["docker", "network", "create", NETWORK], timeout=30)
         source = spec["source"]
@@ -768,6 +775,18 @@ def deploy(args: dict[str, Any], emit: Emit) -> dict[str, Any]:
             method = "Container image"
             image = source["image"]
             _pull(image, source["pull"], say)
+        if spec["build_only"]:
+            say("step", f"Ready to release: {image}")
+            return {
+                "exit_code": 0,
+                "output": "",
+                "result": {
+                    "commit_sha": sha,
+                    "commit_message": message,
+                    "image_ref": image,
+                    "build_plan": method,
+                },
+            }
 
         env_file = _write_env_file(workdir, spec["deployment_id"], spec["env"])
 

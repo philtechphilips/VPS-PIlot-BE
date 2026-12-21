@@ -213,6 +213,68 @@ def _inside(root: str, rel: str) -> bool:
     return parent == real_root or parent.startswith(real_root + os.sep)
 
 
+def restore_targets(app: str, runtime: str) -> dict[str, str]:
+    """Where each folder in an archive goes back to (archive name -> folder).
+    A Docker app's data volume is created if the app hasn't made it yet."""
+    targets = dict(sources(app, runtime))
+    if runtime == "docker" and "volumes/" + data_volume(app) not in targets:
+        d._run(["docker", "volume", "create", data_volume(app)], timeout=30)
+        targets = dict(sources(app, runtime))
+    return targets
+
+
+def put_back(
+    tar: tarfile.TarFile,
+    app: str,
+    runtime: str,
+    mode: str,
+    targets: dict[str, str],
+    emit: b.Emit,
+    state: dict[str, bool],
+) -> tuple[int, int, set[str]]:
+    """Read every entry (mode verify) or put it back in place (replace): the
+    app is stopped first (state["stopped"]; the caller starts it again) and
+    each folder emptied before its files arrive. Returns (files, bytes,
+    folders the archive has that this server doesn't)."""
+    files = size = 0
+    emptied: set[str] = set()
+    missing: set[str] = set()
+    for member in tar:
+        parts = member.name.split("/")
+        arc = "/".join(parts[:1] if parts[0] == "shared" else parts[:2])
+        rel = member.name[len(arc) + 1 :]
+        if member.isreg():
+            files += 1
+            size += member.size
+        if mode == "verify":
+            continue
+        root = targets.get(arc)
+        if root is None:
+            missing.add(arc)
+            continue
+        if not state["stopped"]:
+            emit("step", "Stopping the app")
+            _control(app, runtime, "stop")
+            state["stopped"] = True
+        if arc not in emptied:
+            emit("step", f"Restoring {arc}")
+            _empty(root)
+            emptied.add(arc)
+        if not rel or member.isdev() or member.isfifo():
+            continue
+        if not _inside(root, rel):
+            raise b.Failed(f"Unsafe path in the backup: {member.name}")
+        member.name = rel
+        if member.islnk():
+            link = member.linkname[len(arc) + 1 :]
+            if not member.linkname.startswith(arc + "/") or not _inside(root, link):
+                continue
+            member.linkname = link
+        kwargs = {"filter": "tar"} if hasattr(tarfile, "tar_filter") else {}
+        tar.extract(member, root, **kwargs)
+    return files, size, missing
+
+
 def restore(args: dict[str, Any], emit: b.Emit) -> dict[str, Any]:
     """mode=verify: decrypt and read every entry; replace: put the files back."""
     app, runtime, _, _ = _args(args)
@@ -220,16 +282,9 @@ def restore(args: dict[str, Any], emit: b.Emit) -> dict[str, Any]:
     mode = args.get("mode")
     if mode not in ("replace", "verify"):
         raise Rejected("invalid mode")
-    targets = dict(sources(app, runtime)) if mode == "replace" else {}
-    if (
-        mode == "replace"
-        and runtime == "docker"
-        and "volumes/" + data_volume(app) not in targets
-    ):
-        d._run(["docker", "volume", "create", data_volume(app)], timeout=30)
-        targets = dict(sources(app, runtime))
+    targets = restore_targets(app, runtime) if mode == "replace" else {}
     path, temporary = None, False
-    stopped = False
+    state = {"stopped": False}
     try:
         path, temporary = b._fetch(args, emit)
         b._verify_checksum(path, args.get("sha256"))
@@ -242,49 +297,12 @@ def restore(args: dict[str, Any], emit: b.Emit) -> dict[str, Any]:
                 stderr=subprocess.PIPE,
                 env={**os.environ, "VPB_KEY": key},
             )
-            files = size = 0
-            emptied: set[str] = set()
-            missing: set[str] = set()
             try:
                 assert proc.stdout is not None
                 with tarfile.open(fileobj=proc.stdout, mode="r|gz") as tar:
-                    for member in tar:
-                        parts = member.name.split("/")
-                        arc = "/".join(parts[:1] if parts[0] == "shared" else parts[:2])
-                        rel = member.name[len(arc) + 1 :]
-                        if member.isreg():
-                            files += 1
-                            size += member.size
-                        if mode == "verify":
-                            continue
-                        root = targets.get(arc)
-                        if root is None:
-                            missing.add(arc)
-                            continue
-                        if not stopped:
-                            emit("step", "Stopping the app")
-                            _control(app, runtime, "stop")
-                            stopped = True
-                        if arc not in emptied:
-                            emit("step", f"Restoring {arc}")
-                            _empty(root)
-                            emptied.add(arc)
-                        if not rel or member.isdev() or member.isfifo():
-                            continue
-                        if not _inside(root, rel):
-                            raise b.Failed(f"Unsafe path in the backup: {member.name}")
-                        member.name = rel
-                        if member.islnk():
-                            link = member.linkname[len(arc) + 1 :]
-                            if not member.linkname.startswith(arc + "/") or not _inside(
-                                root, link
-                            ):
-                                continue
-                            member.linkname = link
-                        kwargs = (
-                            {"filter": "tar"} if hasattr(tarfile, "tar_filter") else {}
-                        )
-                        tar.extract(member, root, **kwargs)
+                    files, size, missing = put_back(
+                        tar, app, runtime, mode, targets, emit, state
+                    )
             finally:
                 if proc.stdout:
                     proc.stdout.close()
@@ -312,7 +330,7 @@ def restore(args: dict[str, Any], emit: b.Emit) -> dict[str, Any]:
         emit("error", message)
         return {"exit_code": 1, "output": "", "error": message}
     finally:
-        if stopped:
+        if state["stopped"]:
             emit("step", "Starting the app")
             _control(app, runtime, "start")
         if temporary and path and os.path.exists(path):

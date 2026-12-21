@@ -53,6 +53,30 @@ AUTH_USER_RE = re.compile(r"[A-Za-z0-9._@-]{1,64}")
 BCRYPT_RE = re.compile(r"\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}")
 
 
+def _address(value: Any, what: str) -> str:
+    """Another server's address (a server move forwards to it): a real
+    unicast IP, never this machine or a link-local/cloud metadata one."""
+    import ipaddress
+
+    try:
+        ip = ipaddress.ip_address(value if isinstance(value, str) else "")
+    except ValueError:
+        raise Rejected(f"invalid {what}") from None
+    if (
+        ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_unspecified
+        or ip.is_reserved
+    ):
+        raise Rejected(f"invalid {what}")
+    return str(ip)
+
+
+def _hostport(ip: str, port: int) -> str:
+    return f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}"
+
+
 def _access(site: dict[str, Any]) -> dict[str, Any]:
     """Optional password (bcrypt hash) and IP allowlist for a site."""
     import ipaddress
@@ -135,21 +159,60 @@ def _sites(args: dict[str, Any]) -> list[dict[str, Any]]:
             target = site["redirect_to"]
             if not isinstance(target, str) or not HOST_RE.fullmatch(target):
                 raise Rejected("invalid redirect")
-            clean.append({"host": host, "tls": tls, "redirect_to": target})
+            acme_to = site.get("acme_to")
+            clean.append(
+                {
+                    "host": host,
+                    "tls": tls,
+                    "redirect_to": target,
+                    **(
+                        {"acme_to": _address(acme_to, "address")}
+                        if acme_to is not None and tls == "auto"
+                        else {}
+                    ),
+                }
+            )
+        elif site.get("forward_to") is not None:
+            # Served by another server now (a server move, until DNS points
+            # there): everything goes on to it, which checks access itself.
+            clean.append(
+                {
+                    "host": host,
+                    "tls": tls,
+                    "forward_to": _address(site["forward_to"], "forward address"),
+                }
+            )
         else:
             upstream = site.get("upstream")
             if not isinstance(upstream, str) or not UPSTREAM_RE.fullmatch(upstream):
                 raise Rejected("invalid upstream")
+            acme_to = site.get("acme_to")
             clean.append(
                 {
                     "host": host,
                     "tls": tls,
                     "upstream": upstream,
                     **({"check": check} if check else {}),
+                    # The server it's moving to, which fetches its own
+                    # certificate before DNS points there.
+                    **(
+                        {"acme_to": _address(acme_to, "address")}
+                        if acme_to is not None and tls == "auto"
+                        else {}
+                    ),
                     **_access(site),
                 }
             )
     return clean
+
+
+def _trusted(args: dict[str, Any]) -> list[str]:
+    """Servers that forward visitors here (a server move): the visitor's own
+    address is taken from their X-Forwarded-For."""
+    trusted = args.get("trusted") or []
+    if not isinstance(trusted, list) or len(trusted) > 16:
+        raise Rejected("invalid trusted proxies")
+    return sorted({_address(ip, "trusted proxy") for ip in trusted})
 
 
 def _dial(upstream: str, gateway: str | None) -> str:
@@ -186,7 +249,7 @@ def _ask_site(
             f'`{{query.domain}}.matches("^{LABEL}\\\\.{base}$")`'
         )
         lines.append(f"\thandle @wildcard{number} {{")
-        if site.get("check"):
+        if site.get("check") and "upstream" in site:
             # The app sees the name as the Host, like a visitor's request.
             lines += [
                 f"\t\trewrite * {site['check']}?domain={{query.domain}}",
@@ -201,15 +264,60 @@ def _ask_site(
     return lines
 
 
+def _challenges(host: str, to: str) -> list[str]:
+    """Port 80 for a name whose certificate another server fetches: its
+    Let's Encrypt challenges go there, everything else to HTTPS here."""
+    return [
+        f"http://{host} {{",
+        "\thandle /.well-known/acme-challenge/* {",
+        f"\t\treverse_proxy {_hostport(to, 80)}",
+        "\t}",
+        "\thandle {",
+        "\t\tredir https://{host}{uri} permanent",
+        "\t}",
+        "}",
+        "",
+    ]
+
+
+def _forward(site: dict[str, Any]) -> list[str]:
+    """Pass a site's visitors on to the server it moved to, over HTTPS
+    checked against that server's own certificate for the name."""
+    ip = site["forward_to"]
+    if site["tls"] == "off":
+        return [
+            f"\treverse_proxy {_hostport(ip, 80)} {{",
+            "\t\theader_up Host {host}",
+            "\t}",
+        ]
+    name = "{http.request.host}" if site["host"].startswith("*.") else site["host"]
+    lines = [
+        f"\treverse_proxy https://{_hostport(ip, 443)} {{",
+        "\t\theader_up Host {host}",
+        "\t\ttransport http {",
+        f"\t\t\ttls_server_name {name}",
+    ]
+    if site["tls"] == "internal":
+        # Its certificate is self-signed there too.
+        lines.append("\t\t\ttls_insecure_skip_verify")
+    return lines + ["\t\t}", "\t}"]
+
+
 def render(
-    sites: list[dict[str, Any]], email: str | None, gateway: str | None = None
+    sites: list[dict[str, Any]],
+    email: str | None,
+    gateway: str | None = None,
+    trusted: list[str] | None = None,
 ) -> str:
     """The whole Caddyfile. Inputs are validated, so plain formatting is safe.
-    `gateway` is the server's address on the private network (for host:)."""
+    `gateway` is the server's address on the private network (for host:);
+    `trusted` are servers that forward visitors here."""
     on_demand = [
         s
         for s in sites
-        if s["host"].startswith("*.") and s["tls"] == "auto" and "upstream" in s
+        if s["host"].startswith("*.")
+        and s["tls"] == "auto"
+        and ("upstream" in s or "forward_to" in s)
     ]
     # Caddy doesn't fetch a certificate of its own for a name a wildcard site
     # covers (app.example.com under *.example.com), and an on-demand wildcard
@@ -234,6 +342,12 @@ def render(
             f"\t\task http://127.0.0.1:{ASK_PORT}/",
             "\t}",
         ]
+    if trusted:
+        lines += [
+            "\tservers {",
+            f"\t\ttrusted_proxies static {' '.join(trusted)}",
+            "\t}",
+        ]
     lines += ["}", ""]
     # Sites VPSPilot doesn't manage per app, e.g. the control plane itself
     # when this server hosts it (written by deploy/install.sh).
@@ -252,13 +366,20 @@ def render(
         if "redirect_to" in site:
             scheme = "http" if site["tls"] == "off" else "https"
             lines.append(f"\tredir {scheme}://{site['redirect_to']}{{uri}} permanent")
+        elif "forward_to" in site:
+            # Logged too: the control plane finishes the move once nobody
+            # reaches this server any more.
+            lines += ["\tlog {", "\t\toutput stderr", "\t\tformat json", "\t}"]
+            lines += _forward(site)
         else:
             # Access log (JSON on stderr, rotated by Docker) for request
             # metrics; Caddy redacts cookies and auth headers.
             lines += ["\tlog {", "\t\toutput stderr", "\t\tformat json", "\t}"]
             if site.get("allow"):
                 # Everyone else gets a plain 403 before anything else runs.
-                lines.append(f"\t@blocked not remote_ip {' '.join(site['allow'])}")
+                # Behind a forwarding server, the visitor's own address.
+                matcher = "client_ip" if trusted else "remote_ip"
+                lines.append(f"\t@blocked not {matcher} {' '.join(site['allow'])}")
                 lines.append('\trespond @blocked "Forbidden" 403')
             if site.get("auth"):
                 lines += [
@@ -272,6 +393,9 @@ def render(
             # (on the other container answering to the app's name).
             lines += [f"\treverse_proxy {upstream} {{", "\t\tlb_try_duration 5s", "\t}"]
         lines += ["}", ""]
+        to = site.get("forward_to") or site.get("acme_to")
+        if to and site["tls"] == "auto":
+            lines += _challenges(site["host"], to)
     return "\n".join(lines)
 
 
@@ -303,6 +427,7 @@ def _port_holder(port: int) -> str | None:
 
 def apply(args: dict[str, Any], emit: Emit) -> dict[str, Any]:
     sites = _sites(args)
+    trusted = _trusted(args)
     email = args.get("email")
     if email is not None and (
         not isinstance(email, str) or not EMAIL_RE.fullmatch(email)
@@ -334,7 +459,7 @@ def apply(args: dict[str, Any], emit: Emit) -> dict[str, Any]:
         (g for g in out.split() if re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", g)), None
     )
     with open(candidate, "w") as handle:
-        handle.write(render(sites, email, gateway))
+        handle.write(render(sites, email, gateway, trusted))
     os.chmod(candidate, 0o644)
     running = _running()
     if not running:

@@ -145,8 +145,11 @@ def _acme_email(db: Session) -> str | None:
 
 def desired_sites(db: Session, server_id: str) -> list[dict[str, Any]]:
     from app.apps import moves
+    from app.servers import moving
 
     sites = []
+    # A whole server moving here or away (see servers.moving).
+    changes = moving.proxy_changes(db, server_id)
     here = list(
         db.scalars(
             select(Domain)
@@ -157,10 +160,24 @@ def desired_sites(db: Session, server_id: str) -> list[dict[str, Any]]:
     # An app moving here serves its domains on both servers until DNS moves.
     known = {d.id for d in here}
     here += [d for d in moves.moving_domains(db, server_id) if d.id not in known]
+    ports: dict[str, int | None] = {}
+    for d, port in changes["add"]:
+        if d.id not in known:
+            here.append(d)
+            known.add(d.id)
+            ports[d.id] = port
+    # The old server passes the new one's certificate checks on.
+    acme = {"acme_to": changes["acme_to"]} if changes["acme_to"] else {}
     for d in here:
+        certs = acme if d.tls_mode == "auto" and not is_wildcard(d.hostname) else {}
         if d.redirect_to:
             sites.append(
-                {"host": d.hostname, "tls": d.tls_mode, "redirect_to": d.redirect_to}
+                {
+                    "host": d.hostname,
+                    "tls": d.tls_mode,
+                    "redirect_to": d.redirect_to,
+                    **certs,
+                }
             )
             continue
         app = db.get(Application, d.application_id) if d.application_id else None
@@ -172,14 +189,26 @@ def desired_sites(db: Session, server_id: str) -> list[dict[str, Any]]:
                 "host": d.hostname,
                 "tls": d.tls_mode,
                 # Native apps listen on the server itself, on their public port.
-                "upstream": f"host:{app.host_port}"
+                "upstream": f"host:{ports.get(d.id) or app.host_port}"
                 if app.runtime == "systemd"
                 else f"vp-{app.name}:{app.container_port}",
                 **({"check": check} if check and is_wildcard(d.hostname) else {}),
                 **{k: v for k, v in (d.access or {}).items() if v},
+                **certs,
             }
         )
+    # Moved away: visitors whose DNS still points here are passed on.
+    taken = {s["host"] for s in sites}
+    for d, address in changes["forward"]:
+        if d.hostname not in taken:
+            sites.append({"host": d.hostname, "tls": d.tls_mode, "forward_to": address})
     return sites
+
+
+def trusted_proxies(db: Session, server_id: str) -> list[str]:
+    from app.servers import moving
+
+    return moving.proxy_changes(db, server_id)["trusted"]
 
 
 def apply(
@@ -190,6 +219,9 @@ def apply(
     if server is None or server.enrolled_at is None or server.revoked_at is not None:
         return None
     payload: dict[str, Any] = {"sites": desired_sites(db, server_id)}
+    trusted = trusted_proxies(db, server_id)
+    if trusted:
+        payload["trusted"] = trusted
     email = _acme_email(db)
     if email:
         payload["email"] = email

@@ -35,6 +35,7 @@ from vpspilot_agent import (
     deploy,
     filebackups,
     logs,
+    moving,
     proxy,
     security,
     system,
@@ -162,6 +163,7 @@ OPERATIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     **usage.OPERATIONS,
     **backups.OPERATIONS,
     **transfers.OPERATIONS,
+    **moving.OPERATIONS,
 }
 
 # Long operations that report progress as they go.
@@ -176,6 +178,7 @@ STREAMING_OPS = {
     **security.STREAMING,
     **usage.STREAMING,
     **transfers.STREAMING,
+    **moving.STREAMING,
 }
 
 

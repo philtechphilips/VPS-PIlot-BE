@@ -397,10 +397,18 @@ def _queue(
     label: str,
     request=None,
 ) -> Deployment:
+    from app.servers import moving
+
     server = db.get(Server, app.server_id)
     try:
         _check_runtime(server, app.runtime)
         _check_workers(server, app)
+        if moving.switching(db, app.server_id):
+            raise AppError(
+                409,
+                f"{server.name} is moving to another server right now; deploy "
+                "again in a few minutes",
+            )
     except AppError:
         db.delete(deployment)
         db.commit()
@@ -806,6 +814,10 @@ def store_requests(db: Session, server: Server, rows: list[dict[str, Any]]) -> i
     """Add per-minute counts for the server's domains (rows for hosts it
     doesn't serve are ignored). A minute split across two reads is merged."""
     from app.domains.models import Domain
+    from app.servers import moving
+
+    # Visitors a moved server still passes on aren't its own.
+    rows = moving.forwarded(db, server, rows)
 
     domains = {
         d.hostname: d

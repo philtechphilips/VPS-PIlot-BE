@@ -39,6 +39,9 @@ class Server(Base):
     memory_total: Mapped[int | None] = mapped_column(BigInteger)
     disk_total: Mapped[int | None] = mapped_column(BigInteger)
     ip_addresses: Mapped[list[str]] = mapped_column(JSON, default=list)
+    # The address its agent connects from, as the control plane sees it: a
+    # server behind NAT (most clouds) has no public address of its own.
+    public_ip: Mapped[str | None] = mapped_column(String(45))
     agent_version: Mapped[str | None] = mapped_column(String(32))
     capabilities: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     # Latest service/container/runtime snapshot from the agent
@@ -126,3 +129,32 @@ class MetricRollup(Base):
     load_1: Mapped[float] = mapped_column(Float)
     net_rx_bps: Mapped[float] = mapped_column(Float)
     net_tx_bps: Mapped[float] = mapped_column(Float)
+
+
+class ServerMove(Base):
+    """Moving everything a server runs to another one (see servers.moving):
+    its apps with their files, its databases with their data and logins,
+    and its domains. The old server forwards visitors until DNS moves."""
+
+    __tablename__ = "server_moves"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    source_server_id: Mapped[str] = mapped_column(
+        ForeignKey("servers.id", ondelete="CASCADE"), index=True
+    )
+    target_server_id: Mapped[str] = mapped_column(
+        ForeignKey("servers.id", ondelete="CASCADE"), index=True
+    )
+    # preparing | switching | forwarding | done | failed | canceled
+    status: Mapped[str] = mapped_column(String(16))
+    # build | stop | databases | apps | files | domains | dns | finished
+    step: Mapped[str] = mapped_column(String(16))
+    state: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    error: Mapped[str | None] = mapped_column(String(500))
+    created_by: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), server_default=func.now()
+    )
+    # When the old server stopped serving (the switch) and when it ended.
+    switched_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))

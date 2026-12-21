@@ -36,6 +36,9 @@ def _tick() -> None:
         from app.apps import moves
 
         moves.advance_all(db)
+        from app.servers import moving
+
+        moving.advance_all(db)
         from app.databases import service as databases
 
         databases.sample_due(db)

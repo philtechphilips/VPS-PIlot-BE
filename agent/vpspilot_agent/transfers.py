@@ -44,6 +44,11 @@ def out_path(job_id: str) -> str:
     return os.path.join(OUT_DIR, f"{job_id}.sql.gz")
 
 
+def pack_path(job_id: str) -> str:
+    """A server move's archive (see moving.pack)."""
+    return os.path.join(OUT_DIR, f"{job_id}.tar.gz")
+
+
 def export(args: dict[str, Any], emit: dbs.Emit) -> dict[str, Any]:
     """Plain SQL (portable to any server of the same engine), gzipped."""
     target = dbs._target(args)
@@ -86,9 +91,10 @@ def export(args: dict[str, Any], emit: dbs.Emit) -> dict[str, Any]:
 
 
 def cleanup(args: dict[str, Any]) -> dict[str, Any]:
-    path = out_path(_job_id(args))
-    if os.path.lexists(path):
-        os.unlink(path)
+    job_id = _job_id(args)
+    for path in (out_path(job_id), pack_path(job_id)):
+        if os.path.lexists(path):
+            os.unlink(path)
     return {"exit_code": 0, "output": ""}
 
 

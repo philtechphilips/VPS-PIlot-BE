@@ -630,6 +630,22 @@ def _ready_check(engine: str, container: str, user: str | None) -> list[str]:
     ]
 
 
+def _moved_users(workdir: str) -> str:
+    """A Redis database moved from another server (see moving.unpack) keeps
+    its ACL users: unpack left them here for the new config file."""
+    path = os.path.join(workdir, "moved-users")
+    if not os.path.isfile(path) or os.path.islink(path):
+        return ""
+    with open(path) as handle:
+        lines = [
+            line
+            for line in handle.read().splitlines()
+            if line.startswith("user ") and not line.startswith("user default ")
+        ]
+    os.unlink(path)
+    return "".join(f"{line}\n" for line in lines)
+
+
 def create(args: dict[str, Any], emit: Emit) -> dict[str, Any]:
     """Start a managed database container and wait until it accepts queries."""
     name = _match(NAME_RE, args.get("name"), "database name")
@@ -696,9 +712,11 @@ def create(args: dict[str, Any], emit: Emit) -> dict[str, Any]:
         # The password lives in a root-owned config file readable by the redis
         # user, not on the redis-server command line.
         conf = os.path.join(workdir, "redis.conf")
+        users = _moved_users(workdir)
         fd = os.open(conf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as handle:
             handle.write(f"requirepass {password}\nappendonly yes\nprotected-mode no\n")
+            handle.write(users)
         try:
             os.chown(conf, 999, 1000)  # the redis user in the official image
         except PermissionError:

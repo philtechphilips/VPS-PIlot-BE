@@ -183,6 +183,15 @@ class AppDeployPayload(Strict):
     start_command: Command | None = None
     release_command: Command | None = None
     workers: Annotated[list[Worker], Field(max_length=10)] = []
+    # Build (or pull) only, release later: a server move prepares every app
+    # on the new server before the switch. Docker apps only.
+    build_only: bool = False
+
+    @model_validator(mode="after")
+    def _build_only_docker(self):
+        if self.build_only and self.runtime != "docker":
+            raise ValueError("Only Docker apps can be built ahead")
+        return self
 
 
 class AppExecPayload(Strict):
@@ -335,6 +344,49 @@ class DbImportPayload(DbJob):
     size: Annotated[int, Field(ge=0)]
 
 
+class _MoveData(Strict):
+    kind: Literal["database", "files"]
+    name: AppName | None = None  # database
+    app: AppName | None = None  # files
+    runtime: Runtime = "docker"
+
+    @model_validator(mode="after")
+    def _one_thing(self):
+        if (self.kind == "database") != (self.name is not None) or (
+            self.kind == "files"
+        ) != (self.app is not None):
+            raise ValueError("A database needs its name, files their app")
+        return self
+
+
+class MovePackPayload(_MoveData):
+    """A server move: pack a managed database's volume (stopped meanwhile)
+    or an app's files; the agent uploads the archive."""
+
+    # False: the database stays stopped (it now runs on the new server).
+    restart: bool = True
+
+
+class MoveUnpackPayload(_MoveData):
+    """A server move: unpack what a move.pack job on the old server packed."""
+
+    from_job: HexId
+    size: Annotated[int, Field(ge=0)]
+
+
+class MoveApp(Strict):
+    app: AppName
+    runtime: Runtime = "docker"
+
+
+class MoveAppsPayload(Strict):
+    """A server move: stop the old server's apps while their data is copied
+    (or start them again if the move is called off)."""
+
+    apps: Annotated[list[MoveApp], Field(min_length=1, max_length=500)]
+    action: Literal["stop", "start"]
+
+
 class LogsReadPayload(Strict):
     """Read the systemd journal or a container's output (Logs page)."""
 
@@ -372,6 +424,13 @@ class ProxyAuth(Strict):
 Cidr = Annotated[str, StringConstraints(pattern=r"^[0-9a-fA-F:.]{2,39}(/\d{1,3})?$")]
 
 
+# Another server's address, for a server move (the agent refuses loopback,
+# link-local and the like).
+IpAddress = Annotated[
+    str, StringConstraints(max_length=39, pattern=r"^[0-9a-fA-F:.]{2,39}$")
+]
+
+
 class ProxySite(Strict):
     # A hostname, or *.example.com for every name one level under it.
     host: Annotated[
@@ -396,12 +455,18 @@ class ProxySite(Strict):
         | None
     ) = None
     redirect_to: ProxyHost | None = None
+    # A server move: the site is served by the server at this address now
+    # (forward everything), or will be soon (forward its certificate checks).
+    forward_to: IpAddress | None = None
+    acme_to: IpAddress | None = None
     auth: ProxyAuth | None = None
     allow: Annotated[list[Cidr], Field(max_length=50)] | None = None
 
 
 class ProxyApplyPayload(Strict):
     sites: Annotated[list[ProxySite], Field(max_length=500)]
+    # Servers that forward visitors here during a server move.
+    trusted: Annotated[list[IpAddress], Field(max_length=16)] = []
     email: (
         Annotated[
             str,
@@ -611,6 +676,9 @@ JOB_TYPES: dict[str, type[Strict]] = {
     "db.import": DbImportPayload,
     "app.deploy": AppDeployPayload,
     "app.remove": AppRemovePayload,
+    "move.pack": MovePackPayload,
+    "move.unpack": MoveUnpackPayload,
+    "move.apps": MoveAppsPayload,
     "app.logs": AppLogsPayload,
     "app.exec": AppExecPayload,
     "service.restart": ServicePayload,
