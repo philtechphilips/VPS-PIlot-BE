@@ -43,7 +43,7 @@ def _claim(client, agent):
         complete(client, agent, job["id"])
 
 
-def _server(db: Session, server_id: str, ip: str, version="1.1.12") -> None:
+def _server(db: Session, server_id: str, ip: str, version="1.1.13") -> None:
     _agent(db, server_id, version)
     server = db.get(Server, server_id)
     server.ip_addresses = [ip, "10.0.0.5"]
@@ -80,8 +80,10 @@ def _move(client, headers, src):
     return client.get(f"{SERVERS}/{src}/move", headers=headers).json()["move"]
 
 
-def _prepare(client, admin_headers, db, src, src_agent, dst, dst_agent):
-    """Start the move and get through the build and the certificates."""
+def _prepare(
+    client, admin_headers, db, src, src_agent, dst, dst_agent, image_copies=True
+):
+    """Start the move and get through the images and the certificates."""
     started = client.post(
         f"{SERVERS}/{src}/move", json={"target_server_id": dst}, headers=admin_headers
     )
@@ -117,17 +119,41 @@ def _prepare(client, admin_headers, db, src, src_agent, dst, dst_agent):
     complete(client, dst_agent, job["id"], result={"settings": 1, "logins": 1})
     assert not artifacts.exists(f"{git_pack}.out")
 
-    # The Docker app is built ahead on the new server, at the live commit,
-    # with its variables.
-    job = _claim(client, dst_agent)
-    assert job["type"] == "app.deploy" and job["payload"]["build_only"] is True
-    assert job["payload"]["source"]["ref"] == "c" * 40
-    reply = client.get(f"/agent/v1/jobs/{job['id']}/secrets", headers=dst_agent)
-    assert reply.status_code == 200 and "env" in reply.json()
-    complete(
-        client, dst_agent, job["id"],
-        result={"image_ref": "vpspilot/shop:new", "commit_sha": "c" * 40},
-    )  # fmt: skip
+    # The image the Docker app runs is copied over as it is...
+    job = _claim(client, src_agent)
+    assert job["type"] == "move.pack"
+    assert job["payload"] == {
+        "kind": "image", "name": None, "app": "shop", "runtime": "docker",
+        "image": "vpspilot/shop:old", "restart": True,
+    }  # fmt: skip
+    if image_copies:
+        upload = client.put(
+            f"/agent/v1/jobs/{job['id']}/artifact", content=b"img", headers=src_agent
+        )
+        assert upload.status_code == 202, upload.text
+        complete(client, src_agent, job["id"])
+        image_pack = job["id"]
+        job = _claim(client, dst_agent)
+        assert job["type"] == "move.unpack" and job["payload"]["kind"] == "image"
+        assert job["payload"]["from_job"] == image_pack
+        assert job["payload"]["image"] == "vpspilot/shop:old"
+        complete(
+            client, dst_agent, job["id"], result={"image_ref": "vpspilot/shop:old"}
+        )
+        assert not artifacts.exists(f"{image_pack}.out")
+    else:
+        # ...or, if that fails, built ahead on the new server at the live
+        # commit, with its variables.
+        finish(client, src_agent, job["id"], ok=False, error="no space left")
+        job = _claim(client, dst_agent)
+        assert job["type"] == "app.deploy" and job["payload"]["build_only"] is True
+        assert job["payload"]["source"]["ref"] == "c" * 40
+        reply = client.get(f"/agent/v1/jobs/{job['id']}/secrets", headers=dst_agent)
+        assert reply.status_code == 200 and "env" in reply.json()
+        complete(
+            client, dst_agent, job["id"],
+            result={"image_ref": "vpspilot/shop:new", "commit_sha": "c" * 40},
+        )  # fmt: skip
 
     # Its certificate is there before the switch.
     job = _claim(client, dst_agent)
@@ -171,7 +197,7 @@ def test_a_whole_server_moves(client, admin_headers, db: Session):
     assert job["type"] == "move.pack"
     assert job["payload"] == {
         "kind": "database", "name": "main", "app": None, "runtime": "docker",
-        "restart": False,
+        "image": None, "restart": False,
     }  # fmt: skip
     upload = client.put(
         f"/agent/v1/jobs/{job['id']}/artifact", content=b"volume", headers=src_agent
@@ -204,9 +230,9 @@ def test_a_whole_server_moves(client, admin_headers, db: Session):
     job = _claim(client, dst_agent)
     assert job["type"] == "app.deploy" and job["payload"]["build_only"] is False
     assert job["payload"]["source"] == {
-        "type": "image", "image": "vpspilot/shop:new", "pull": False,
+        "type": "image", "image": "vpspilot/shop:old", "pull": False,
     }  # fmt: skip
-    complete(client, dst_agent, job["id"], result={"image_ref": "vpspilot/shop:new"})
+    complete(client, dst_agent, job["id"], result={"image_ref": "vpspilot/shop:old"})
     shop = db.get(Application, app["id"])
     db.refresh(shop)
     assert shop.server_id == dst
@@ -267,7 +293,9 @@ def test_a_whole_server_moves(client, admin_headers, db: Session):
 
 def test_a_failed_switch_puts_everything_back(client, admin_headers, db: Session):
     app, instance, src, src_agent, dst, dst_agent = _setup(client, admin_headers, db)
-    _prepare(client, admin_headers, db, src, src_agent, dst, dst_agent)
+    _prepare(
+        client, admin_headers, db, src, src_agent, dst, dst_agent, image_copies=False
+    )
     complete(client, src_agent, _claim(client, src_agent)["id"])  # stop
     job = _claim(client, src_agent)  # pack
     client.put(f"/agent/v1/jobs/{job['id']}/artifact", content=b"v", headers=src_agent)
@@ -302,9 +330,9 @@ def test_what_stops_a_move(client, admin_headers, db: Session):
     refused = client.post(
         f"{SERVERS}/{src}/move", json={"target_server_id": dst}, headers=admin_headers
     )
-    assert refused.status_code == 409 and "1.1.12" in refused.json()["detail"]
+    assert refused.status_code == 409 and "1.1.13" in refused.json()["detail"]
 
-    _agent(db, dst, "1.1.12")
+    _agent(db, dst, "1.1.13")
     target = db.get(Server, dst)
     target.arch = "aarch64"
     db.commit()

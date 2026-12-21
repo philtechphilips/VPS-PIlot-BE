@@ -51,7 +51,9 @@ from app.servers.models import Server, ServerMove
 
 logger = logging.getLogger(__name__)
 
-MOVE_AGENT = (1, 1, 12)
+MOVE_AGENT = (1, 1, 13)
+# How the agent tags the images it builds: vpspilot/<app>:<tag>.
+IMAGE_PREFIX = "vpspilot"
 ACTIVE = ("preparing", "switching", "forwarding")
 # Jobs wait their turn behind the move's other jobs (an agent runs one at
 # a time): a build or a copy can take a while.
@@ -407,6 +409,8 @@ def _app_entry(
         "port": port,
         "deployed": current is not None,
         "commit": current.commit_sha if current else None,
+        # What runs on the old server, copied as is if VPSPilot built it.
+        "live_image": current.image_ref if current else None,
         "image": None,
         "files": _has_files(app) and current is not None,
         "stage": "release",
@@ -588,33 +592,100 @@ def _git_login(
         job = _queue(db, move, source, "move.pack", {"kind": "git"}, "pack-git")
         state["git_pack"] = job.id
         raise _Wait()
-    _done(db, state["git_pack"], f"Copying the git login on {source.name}")
     name = f"{state['git_pack']}.out"
-    if not state.get("git_unpack"):
-        if not artifacts.exists(name):
-            raise _Fail("The git login never arrived")
-        payload = {"kind": "git", "from_job": state["git_pack"]}
-        job = _queue(
-            db,
-            move,
-            target,
-            "move.unpack",
-            {**payload, "size": artifacts.size(name)},
-            "unpack-git",
-        )
-        state["git_unpack"] = job.id
-        raise _Wait()
-    _done(db, state["git_unpack"], f"Copying the git login to {target.name}")
+    try:
+        _done(db, state["git_pack"], f"Copying the git login on {source.name}")
+        if not state.get("git_unpack"):
+            if not artifacts.exists(name):
+                raise _Fail("The git login never arrived")
+            payload = {"kind": "git", "from_job": state["git_pack"]}
+            job = _queue(
+                db,
+                move,
+                target,
+                "move.unpack",
+                {**payload, "size": artifacts.size(name)},
+                "unpack-git",
+            )
+            state["git_unpack"] = job.id
+            raise _Wait()
+        _done(db, state["git_unpack"], f"Copying the git login to {target.name}")
+    except _Fail as error:
+        # Only builds need it, and most apps' images are copied: a build
+        # that can't fetch says so itself.
+        logger.warning("server move %s: %s", move.id, error)
     artifacts.delete(name)
     state["git_done"] = True
 
 
-def _build(db: Session, move: ServerMove, state: dict, target: Server) -> None:
+def _copy_image(
+    db: Session,
+    move: ServerMove,
+    state: dict,
+    entry: dict[str, Any],
+    app: Application,
+    source: Server,
+    target: Server,
+) -> bool:
+    """Copies the image the app runs on the old server to the new one.
+    True once it's there; False if it has to be built there instead."""
+    image = entry.get("live_image") or ""
+    if (
+        entry.get("copy_failed")
+        or _arch(source) != _arch(target)
+        or not image.startswith(f"{IMAGE_PREFIX}/{app.name}:")
+    ):
+        return False
+    tag = f"image:{app.id}"
+    if not entry.get("image_pack"):
+        # One at a time: each passes through the control plane's disk.
+        if any(
+            e.get("image_pack") and not e.get("image_done") and not e.get("copy_failed")
+            for e in state["apps"]
+        ):
+            raise _Wait()
+        what = {"kind": "image", "app": app.name, "image": image}
+        entry["image_pack"] = _queue(
+            db, move, source, "move.pack", what, f"pack-{tag}"
+        ).id
+        raise _Wait()
+    name = f"{entry['image_pack']}.out"
+    try:
+        _done(db, entry["image_pack"], f"Copying {app.name}'s image on {source.name}")
+        if not entry.get("image_unpack"):
+            if not artifacts.exists(name):
+                raise _Fail(f"{app.name}'s image never arrived")
+            payload = {"kind": "image", "app": app.name, "image": image}
+            payload.update(from_job=entry["image_pack"], size=artifacts.size(name))
+            job = _queue(db, move, target, "move.unpack", payload, f"unpack-{tag}")
+            entry["image_unpack"] = job.id
+            raise _Wait()
+        _done(db, entry["image_unpack"], f"Copying {app.name}'s image to {target.name}")
+    except _Fail as error:
+        # Built there instead.
+        entry["copy_failed"] = str(error)[:300]
+        artifacts.delete(name)
+        return False
+    artifacts.delete(name)
+    entry["image_done"] = True
+    entry["image"] = image
+    return True
+
+
+def _build(
+    db: Session, move: ServerMove, state: dict, source: Server, target: Server
+) -> None:
+    """Gets every Docker app's image onto the new server while the old one
+    still serves: the very image it runs there, or (other processor kind,
+    or the copy failed) built at the live commit, or pulled."""
+
     def one(entry: dict[str, Any]) -> None:
         if entry["runtime"] != "docker" or not entry["deployed"] or entry["image"]:
             return
         app = db.get(Application, entry["id"])
         if app is None:
+            return
+        if _copy_image(db, move, state, entry, app, source, target):
             return
         if not entry.get("build"):
             payload = apps._payload(
@@ -624,10 +695,13 @@ def _build(db: Session, move: ServerMove, state: dict, target: Server) -> None:
             job = _queue(db, move, target, "app.deploy", payload, f"build:{app.id}")
             entry["build"] = job.id
             raise _Wait()
-        job = _done(db, entry["build"], f"Building {app.name} on {target.name}")
+        what = f"Building {app.name} on {target.name}"
+        if entry.get("copy_failed"):
+            what += f" (copying its image failed: {entry['copy_failed']})"
+        job = _done(db, entry["build"], what)
         entry["image"] = (job.result or {}).get("image_ref")
         if not entry["image"]:
-            raise _Fail(f"Building {app.name} on {target.name} gave no image")
+            raise _Fail(f"{what} gave no image")
         if not entry["commit"]:
             entry["commit"] = (job.result or {}).get("commit_sha")
 
@@ -982,7 +1056,7 @@ def advance(db: Session, move: ServerMove) -> None:
                     _apply(db, source.id, move)
                     _apply(db, target.id, move)
                 _git_login(db, move, state, source, target)
-                _build(db, move, state, target)
+                _build(db, move, state, source, target)
                 _certificates(db, move, state, source, target)
                 move.status, move.step = "switching", "stop"
                 move.switched_at = _now()
@@ -1024,8 +1098,10 @@ def _failed(db: Session, move: ServerMove, state: dict, reason: str) -> None:
     for entry in [*state.get("apps", []), *state.get("databases", [])]:
         if entry.get("pack"):
             artifacts.delete(f"{entry['pack']}.out")
-    if state.get("git_pack"):
-        artifacts.delete(f"{state['git_pack']}.out")
+    for entry in [state, *state.get("apps", [])]:
+        for key in ("git_pack", "image_pack"):
+            if entry.get(key):
+                artifacts.delete(f"{entry[key]}.out")
     if move.switched_at is not None:
         _undo(db, move, state)
     else:

@@ -346,19 +346,27 @@ class DbImportPayload(DbJob):
 
 class _MoveData(Strict):
     # git: the old server's git login, so builds can fetch what it could.
-    kind: Literal["database", "files", "git"]
+    # image: a Docker app's image as VPSPilot built it on the old server.
+    kind: Literal["database", "files", "git", "image"]
     name: AppName | None = None  # database
-    app: AppName | None = None  # files
+    app: AppName | None = None  # files, image
     runtime: Runtime = "docker"
+    image: ImageRef | None = None  # image
 
     @model_validator(mode="after")
     def _one_thing(self):
-        if (self.kind == "database") != (self.name is not None) or (
-            self.kind == "files"
-        ) != (self.app is not None):
-            raise ValueError(
-                "A database needs its name, files their app; the git login neither"
-            )
+        needs = {
+            "database": ("name",),
+            "files": ("app",),
+            "git": (),
+            "image": ("app", "image"),
+        }[self.kind]
+        for field in ("name", "app", "image"):
+            if (getattr(self, field) is not None) != (field in needs):
+                raise ValueError(
+                    "A database needs its name, files their app, an image its "
+                    "app and image, the git login neither"
+                )
         return self
 
 

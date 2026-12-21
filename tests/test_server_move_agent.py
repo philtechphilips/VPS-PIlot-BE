@@ -250,3 +250,77 @@ def test_a_git_login_archive_cant_slip_in_commands(tmp_path, monkeypatch):
     assert _settings(tmp_path) == ["credential.helper=!/usr/bin/gh auth git-credential"]
     assert not (tmp_path / ".git-credentials").exists()
     assert not (tmp_path.parent / ".bashrc").exists()
+
+
+def _saved(names):
+    """What `docker save` writes, gzipped as a move packs it."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for arc, data in [*names.items(), ("blobs/sha256/ab", b"layer")]:
+            raw = data if isinstance(data, bytes) else json.dumps(data).encode()
+            info = tarfile.TarInfo(arc)
+            info.size = len(raw)
+            tar.addfile(info, io.BytesIO(raw))
+    buf.seek(0)
+    return buf
+
+
+IMAGE = "vpspilot/shop:c0ffee123456-ab12cd"
+SAVED = {
+    "manifest.json": [{"Config": "x", "RepoTags": [IMAGE], "Layers": []}],
+    "index.json": {
+        "manifests": [
+            {
+                "annotations": {
+                    "io.containerd.image.name": f"docker.io/{IMAGE}",
+                    "org.opencontainers.image.ref.name": "c0ffee123456-ab12cd",
+                }
+            }
+        ]
+    },
+    "repositories": {"vpspilot/shop": {"c0ffee123456-ab12cd": "ab"}},
+}
+
+
+def test_only_the_apps_own_image_is_copied():
+    assert moving._image({"app": "shop", "image": IMAGE}) == IMAGE
+    for image in ("nginx:latest", "vpspilot/other:abc", "vpspilot/shop", "postgres:16"):
+        with pytest.raises(Rejected):
+            moving._image({"app": "shop", "image": image})
+    with pytest.raises(Rejected):
+        moving._image({"app": "shop", "image": IMAGE, "runtime": "systemd"})
+
+
+def test_an_image_archive_is_loaded_only_if_it_names_that_image():
+    moving._image_names(_saved(SAVED), IMAGE)
+    # Anything that would retag another image (a database's, say) is refused.
+    for names in (
+        {**SAVED, "manifest.json": [{"RepoTags": [IMAGE, "postgres:16"]}]},
+        {"manifest.json": [{"RepoTags": ["vpspilot/shop:other"]}]},
+        {
+            **SAVED,
+            "index.json": {
+                "manifests": [{"annotations": {"io.containerd.image.name": "redis:7"}}]
+            },
+        },
+        {**SAVED, "repositories": {"postgres": {"16": "ab"}}},
+        {"repositories": {"vpspilot/shop": {"c0ffee123456-ab12cd": "ab"}}},
+    ):
+        with pytest.raises(OSError):
+            moving._image_names(_saved(names), IMAGE)
+
+
+def test_a_refused_image_archive_never_reaches_docker(tmp_path, monkeypatch):
+    path = tmp_path / "in"
+    path.write_bytes(
+        _saved({"manifest.json": [{"RepoTags": ["postgres:16"]}]}).getvalue()
+    )
+    calls = []
+    monkeypatch.setattr(moving.subprocess, "run", lambda *a, **k: calls.append(a))
+    events = []
+    fd = os.open(path, os.O_RDONLY)
+    done = moving._unpack_image(
+        {"app": "shop", "image": IMAGE}, fd, lambda *e: events.append(e)
+    )
+    assert done["exit_code"] == 1 and "other images" in done["error"]
+    assert calls == []

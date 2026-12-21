@@ -10,6 +10,8 @@ server unpacks what its agent downloaded (move.unpack).
   the new server the volume is filled first, so the database container
   starts on exactly the same data, users and passwords.
 - An app's files are what its backups hold (see filebackups.sources).
+- A Docker app's image, as VPSPilot built it there: the new server runs
+  exactly what ran on the old one, without fetching or building anything.
 - The git login (credential settings, insteadOf rewrites and saved
   credentials of root, whose git the deploys use): builds on the new
   server can fetch whatever the old one could. Only what's missing there
@@ -21,10 +23,12 @@ copied.
 
 from __future__ import annotations
 
+import gzip
 import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import tarfile
 from typing import Any
@@ -70,6 +74,10 @@ GIT_HELPER_RE = re.compile(
 )
 GIT_LINE_RE = re.compile(r"https?://\S{1,2000}")
 MAX_GIT_FILE = 1 << 20
+# What `docker save` writes that names the image (and so what `docker load`
+# would tag): checked before anything is loaded.
+IMAGE_NAMES = ("manifest.json", "index.json", "repositories")
+MAX_IMAGE_NAMES = 1 << 20
 
 
 def _app(item: Any) -> tuple[str, str]:
@@ -236,6 +244,117 @@ def _merge_git_login(tar: tarfile.TarFile, emit: Emit) -> dict[str, int]:
     return added
 
 
+def _image(args: dict[str, Any]) -> str:
+    """Only an image VPSPilot built for the app (vpspilot/<app>:<tag>)."""
+    app, runtime = _app(args)
+    image = d._match(d.IMAGE_RE, args.get("image"), "image")
+    tag = image.removeprefix(f"{d.IMAGE_PREFIX}/{app}:")
+    if runtime != "docker" or tag == image or not re.fullmatch(r"[\w.-]{1,128}", tag):
+        raise Rejected("invalid image")
+    return image
+
+
+def _pack_image(args: dict[str, Any], emit: Emit) -> dict[str, Any]:
+    image = _image(args)
+    path = transfers.pack_path(transfers._job_id(args))
+    os.makedirs(transfers.OUT_DIR, mode=0o711, exist_ok=True)
+    os.chmod(transfers.OUT_DIR, 0o711)
+    try:
+        if dbs._run(["docker", "image", "inspect", image], 15)[0] != 0:
+            raise OSError(f"{image} isn't on this server any more")
+        emit("step", f"Saving {image}")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with (
+            os.fdopen(fd, "wb") as out,
+            gzip.GzipFile(fileobj=out, mode="wb", compresslevel=1) as packed,
+            subprocess.Popen(
+                ["docker", "save", image],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            ) as save,
+        ):
+            shutil.copyfileobj(save.stdout, packed, 1 << 20)
+            error = save.stderr.read().decode(errors="replace")
+            if save.wait() != 0:
+                raise OSError(f"docker save failed: {dbs._clean_error(error)}")
+    except OSError as error:
+        if os.path.lexists(path):
+            os.unlink(path)
+        emit("error", str(error))
+        return {"exit_code": 1, "output": "", "error": f"Packing failed: {error}"}
+    _hand_to_agent(path)
+    total = os.path.getsize(path)
+    emit("info", f"{image} packed into {total} bytes")
+    return {"exit_code": 0, "output": "", "result": {"path": path, "size": total}}
+
+
+def _image_names(handle: Any, image: str) -> None:
+    """Refuses an archive that would tag anything but this image."""
+    repo, _, tag = image.rpartition(":")
+    full = {image, f"docker.io/{image}", f"docker.io/library/{image}"}
+    found = False
+    with tarfile.open(fileobj=handle, mode="r|gz") as tar:
+        for member in tar:
+            name = member.name.removeprefix("./")
+            if name not in IMAGE_NAMES:
+                continue
+            if not member.isreg() or member.size > MAX_IMAGE_NAMES:
+                raise OSError(f"the image archive's {name} isn't usable")
+            source = tar.extractfile(member)
+            data = json.loads(source.read() if source else b"null")
+            if name == "manifest.json":
+                for entry in data if isinstance(data, list) else [None]:
+                    tags = entry.get("RepoTags") if isinstance(entry, dict) else None
+                    if not isinstance(tags, list) or not set(tags) <= full:
+                        raise OSError("the image archive names other images")
+                    found = found or bool(tags)
+            elif name == "index.json":
+                items = data.get("manifests") if isinstance(data, dict) else None
+                for item in items if isinstance(items, list) else [None]:
+                    notes = (
+                        item.get("annotations") if isinstance(item, dict) else {}
+                    ) or {}
+                    if not isinstance(notes, dict):
+                        raise OSError("the image archive names other images")
+                    named = notes.get("io.containerd.image.name")
+                    ref = notes.get("org.opencontainers.image.ref.name")
+                    if (named is not None and named not in full) or (
+                        ref is not None and ref not in (tag, image)
+                    ):
+                        raise OSError("the image archive names other images")
+            elif not isinstance(data, dict) or any(
+                key != repo or not isinstance(tags, dict) or set(tags) - {tag}
+                for key, tags in data.items()
+            ):
+                raise OSError("the image archive names other images")
+    if not found:
+        raise OSError(f"the image archive doesn't hold {image}")
+
+
+def _unpack_image(args: dict[str, Any], fd: int, emit: Emit) -> dict[str, Any]:
+    try:
+        image = _image(args)
+        with os.fdopen(os.dup(fd), "rb") as handle:
+            _image_names(handle, image)
+        os.lseek(fd, 0, os.SEEK_SET)
+        emit("step", f"Loading {image}")
+        done = subprocess.run(
+            ["docker", "load"], stdin=fd, capture_output=True, check=False
+        )
+        if done.returncode != 0:
+            error = dbs._clean_error(done.stderr.decode(errors="replace"))
+            raise OSError(f"docker load failed: {error}")
+        if dbs._run(["docker", "image", "inspect", image], 15)[0] != 0:
+            raise OSError(f"{image} wasn't loaded")
+    except (OSError, ValueError, tarfile.TarError) as error:
+        emit("error", str(error))
+        return {"exit_code": 1, "output": "", "error": f"Unpacking failed: {error}"}
+    finally:
+        os.close(fd)
+    emit("info", f"{image} is ready")
+    return {"exit_code": 0, "output": "", "result": {"image_ref": image}}
+
+
 def _hand_to_agent(path: str) -> None:
     """Readable by the agent (which uploads it), like database exports."""
     ids = transfers._agent_ids()
@@ -246,6 +365,8 @@ def _hand_to_agent(path: str) -> None:
 
 def pack(args: dict[str, Any], emit: Emit) -> dict[str, Any]:
     kind = args.get("kind")
+    if kind == "image":
+        return _pack_image(args, emit)
     job_id = transfers._job_id(args)
     if kind == "database":
         name, container = _database(args)
@@ -363,6 +484,8 @@ def _fill_volume(tar: tarfile.TarFile, root: str, name: str) -> tuple[int, int]:
 def unpack(args: dict[str, Any], emit: Emit) -> dict[str, Any]:
     kind = args.get("kind")
     fd = transfers._open_upload(args.get("path"))
+    if kind == "image":
+        return _unpack_image(args, fd, emit)
     state = {"stopped": False}
     app = runtime = None
     try:
