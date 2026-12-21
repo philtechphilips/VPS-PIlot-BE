@@ -51,7 +51,7 @@ from app.servers.models import Server, ServerMove
 
 logger = logging.getLogger(__name__)
 
-MOVE_AGENT = (1, 1, 11)
+MOVE_AGENT = (1, 1, 12)
 ACTIVE = ("preparing", "switching", "forwarding")
 # Jobs wait their turn behind the move's other jobs (an agent runs one at
 # a time): a build or a copy can take a while.
@@ -569,6 +569,46 @@ def _source_for(app: Application, entry: dict[str, Any], db: Session) -> dict:
     return {"type": "image", "image": image, "pull": True}
 
 
+def _git_login(
+    db: Session, move: ServerMove, state: dict, source: Server, target: Server
+) -> None:
+    """Copies the old server's git login (what root's git logs in with) to
+    the new one before anything is built there, so it can fetch every
+    repository the old one could. The new server's own login stays."""
+    if state.get("git_done"):
+        return
+    if not state.get("git_pack"):
+        uses_git = False
+        for entry in state["apps"]:
+            app = db.get(Application, entry["id"]) if entry["deployed"] else None
+            uses_git = uses_git or (app is not None and app.source_type == "git")
+        if not uses_git:
+            state["git_done"] = True
+            return
+        job = _queue(db, move, source, "move.pack", {"kind": "git"}, "pack-git")
+        state["git_pack"] = job.id
+        raise _Wait()
+    _done(db, state["git_pack"], f"Copying the git login on {source.name}")
+    name = f"{state['git_pack']}.out"
+    if not state.get("git_unpack"):
+        if not artifacts.exists(name):
+            raise _Fail("The git login never arrived")
+        payload = {"kind": "git", "from_job": state["git_pack"]}
+        job = _queue(
+            db,
+            move,
+            target,
+            "move.unpack",
+            {**payload, "size": artifacts.size(name)},
+            "unpack-git",
+        )
+        state["git_unpack"] = job.id
+        raise _Wait()
+    _done(db, state["git_unpack"], f"Copying the git login to {target.name}")
+    artifacts.delete(name)
+    state["git_done"] = True
+
+
 def _build(db: Session, move: ServerMove, state: dict, target: Server) -> None:
     def one(entry: dict[str, Any]) -> None:
         if entry["runtime"] != "docker" or not entry["deployed"] or entry["image"]:
@@ -941,6 +981,7 @@ def advance(db: Session, move: ServerMove) -> None:
                     _save(db, move, state)
                     _apply(db, source.id, move)
                     _apply(db, target.id, move)
+                _git_login(db, move, state, source, target)
                 _build(db, move, state, target)
                 _certificates(db, move, state, source, target)
                 move.status, move.step = "switching", "stop"
@@ -983,6 +1024,8 @@ def _failed(db: Session, move: ServerMove, state: dict, reason: str) -> None:
     for entry in [*state.get("apps", []), *state.get("databases", [])]:
         if entry.get("pack"):
             artifacts.delete(f"{entry['pack']}.out")
+    if state.get("git_pack"):
+        artifacts.delete(f"{state['git_pack']}.out")
     if move.switched_at is not None:
         _undo(db, move, state)
     else:

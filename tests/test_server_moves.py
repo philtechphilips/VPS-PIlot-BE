@@ -43,7 +43,7 @@ def _claim(client, agent):
         complete(client, agent, job["id"])
 
 
-def _server(db: Session, server_id: str, ip: str, version="1.1.11") -> None:
+def _server(db: Session, server_id: str, ip: str, version="1.1.12") -> None:
     _agent(db, server_id, version)
     server = db.get(Server, server_id)
     server.ip_addresses = [ip, "10.0.0.5"]
@@ -98,6 +98,24 @@ def _prepare(client, admin_headers, db, src, src_agent, dst, dst_agent):
     assert job["type"] == "proxy.apply"
     assert job["payload"]["sites"][0]["upstream"] == "vp-shop:3000"
     complete(client, dst_agent, job["id"])
+
+    # The old server's git login goes along first, so the new one can fetch
+    # the same repositories.
+    job = _claim(client, src_agent)
+    assert job["type"] == "move.pack" and job["payload"]["kind"] == "git"
+    upload = client.put(
+        f"/agent/v1/jobs/{job['id']}/artifact", content=b"login", headers=src_agent
+    )
+    assert upload.status_code == 202, upload.text
+    complete(client, src_agent, job["id"])
+    git_pack = job["id"]
+    job = _claim(client, dst_agent)
+    assert job["type"] == "move.unpack" and job["payload"]["kind"] == "git"
+    assert job["payload"]["from_job"] == git_pack
+    got = client.get(f"/agent/v1/jobs/{job['id']}/artifact", headers=dst_agent)
+    assert got.content == b"login"
+    complete(client, dst_agent, job["id"], result={"settings": 1, "logins": 1})
+    assert not artifacts.exists(f"{git_pack}.out")
 
     # The Docker app is built ahead on the new server, at the live commit,
     # with its variables.
@@ -284,9 +302,9 @@ def test_what_stops_a_move(client, admin_headers, db: Session):
     refused = client.post(
         f"{SERVERS}/{src}/move", json={"target_server_id": dst}, headers=admin_headers
     )
-    assert refused.status_code == 409 and "1.1.11" in refused.json()["detail"]
+    assert refused.status_code == 409 and "1.1.12" in refused.json()["detail"]
 
-    _agent(db, dst, "1.1.11")
+    _agent(db, dst, "1.1.12")
     target = db.get(Server, dst)
     target.arch = "aarch64"
     db.commit()

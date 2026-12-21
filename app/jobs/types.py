@@ -345,7 +345,8 @@ class DbImportPayload(DbJob):
 
 
 class _MoveData(Strict):
-    kind: Literal["database", "files"]
+    # git: the old server's git login, so builds can fetch what it could.
+    kind: Literal["database", "files", "git"]
     name: AppName | None = None  # database
     app: AppName | None = None  # files
     runtime: Runtime = "docker"
@@ -355,7 +356,9 @@ class _MoveData(Strict):
         if (self.kind == "database") != (self.name is not None) or (
             self.kind == "files"
         ) != (self.app is not None):
-            raise ValueError("A database needs its name, files their app")
+            raise ValueError(
+                "A database needs its name, files their app; the git login neither"
+            )
         return self
 
 
